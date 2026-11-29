@@ -714,12 +714,25 @@ def settings_for_date_view(layer: QgsMapLayer, settings: PluginSettings) -> Plug
     )
 
 
-_DATETIME_QUERY = re.compile(r"[?&]datetime=([^&'\s]+)")
-# The clause :func:`.core.asof.cql2_filter` writes, as it reads inside a saved source:
-# QgsDataSourceUri may have escaped its single quotes with a backslash on the way.
+_DATETIME_QUERY = re.compile(r"[?&]datetime=(?P<moment>[^&'\s]+)")
+# A single quote inside a saved source: QgsDataSourceUri may have escaped the ones inside a
+# value with a backslash on the way.
+_Q = r"\\?'"
+_COLUMN = r'"(?:[^"]|"")+"'
+# The clause :func:`.core.asof.cql2_filter` writes.
+_AS_OF_CLAUSE = (
+    rf"{_COLUMN}\s*<=\s*{_Q}(?P<moment>\d{{4}}-\d{{2}}-\d{{2}}T[^'\\]*){_Q}\s+AND\s+"
+    rf"\((?P<upper>{_COLUMN})\s+IS\s+NULL\s+OR\s+(?P=upper)\s*>\s*{_Q}(?P=moment){_Q}\)"
+)
+# The clauses the plugin has ANDed after it: the track canary, bare and later inside
+# coalesce(), and the geometry family of a split mixed collection.
+_OWN_CLAUSE = rf"(?:{_COLUMN}|coalesce\({_COLUMN},\s*{_Q}{_Q}\))\s*=\s*{_Q}[^'\\]*{_Q}"
+# The whole `filter` as the plugin wrote it: the clause alone, or bracketed first with
+# :func:`.core.expressions.all_of`. QGIS keeps a Layer > Filter... expression in this same
+# parameter, so a clause of this shape anywhere else is part of the analyst's own filter.
 _CQL2_AS_OF = re.compile(
-    r"<=\s*\\?'(\d{4}-\d{2}-\d{2}T[^'\\]*)\\?'\s+AND\s+"
-    r"\(\"[^\"]*\"\s+IS\s+NULL\s+OR\s+\"[^\"]*\"\s*>\s*\\?'\1\\?'\)"
+    rf"(?:^|\s)filter='(?P<wrapped>\()?{_AS_OF_CLAUSE}"
+    rf"(?(wrapped)\)(?:\s+AND\s+\({_OWN_CLAUSE}\))+)'(?=\s|$)"
 )
 
 
@@ -733,12 +746,19 @@ def saved_valid_time_of(layer: QgsMapLayer) -> str:
     dated views, which carry a date by design, are excluded. Such a layer keeps the date in
     its saved source after the setting is cleared, which is why it has to be found and
     named.
+
+    The clause counts only as the whole ``filter`` the plugin wrote, alone or first before
+    its own canary and geometry-family clauses. That parameter also holds whatever the
+    analyst sets in Layer > Filter..., and a filter of theirs that merely contains a clause
+    of this shape is theirs: renaming that layer and telling them to re-add it would be
+    wrong. Only a character-for-character copy of the plugin's filter still matches, and
+    nothing in the source can tell that one apart.
     """
     if is_date_view(layer):
         return ""
     source = layer.source()
     match = _DATETIME_QUERY.search(source) or _CQL2_AS_OF.search(source)
-    return unquote(match.group(1)) if match else ""
+    return unquote(match.group("moment")) if match else ""
 
 
 # Only ever a prefix: the warning says the names "start with" it, and text like it inside a

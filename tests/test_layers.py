@@ -16,9 +16,10 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from qgis_label_client import layers as layer_tools
-from qgis_label_client.core import asof
+from qgis_label_client.core import asof, expressions, tracks
 from qgis_label_client.core.errors import BackendError, MixedGeometryError
 from qgis_label_client.core.registry import parse_registry
+from qgis_label_client.core.uri import build_oapif_uri
 
 REGISTRY = parse_registry({"classes": [{"class_id": "alpha", "label_en": "Alpha"}]})
 
@@ -443,6 +444,40 @@ def test_a_live_layer_built_with_the_cql2_date_mechanism_is_found_by_its_filter(
     bare.source = lambda: "filter='" + asof.cql2_filter(date(2026, 9, 22)) + "'"
     for layer in (escaped, bare):
         assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
+
+
+def _filtered(expression: str) -> _FakeLayer:
+    layer = _FakeLayer("Survey", TRACKED_FIELDS)
+    uri = build_oapif_uri(
+        landing_url="https://api.example.org/oapif/", collection_id="label", cql_filter=expression
+    )
+    layer.source = lambda: uri
+    return layer
+
+
+def test_the_cql2_date_is_found_before_the_clauses_the_plugin_ands_after_it():
+    # Tracked layers got a canary after it, in its old and current forms, and a split mixed
+    # collection a geometry family too.
+    clause = asof.cql2_filter(date(2026, 9, 22))
+    canary = tracks.canary_filter(TRACK)
+    old_canary = expressions.equals("track_id", TRACK.track_id)
+    family = expressions.equals("geom_family", "Polygon")
+    for after in ((canary,), (old_canary,), (canary, family), (family,)):
+        layer = _filtered(expressions.all_of(clause, *after))
+        assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
+
+
+def test_a_filter_the_analyst_wrote_around_a_date_clause_is_not_the_retired_date():
+    # QGIS keeps a Layer > Filter... expression in the same `filter` the plugin wrote to,
+    # so a clause of the plugin's shape inside the analyst's own filter is theirs.
+    clause = asof.cql2_filter(date(2026, 1, 1))
+    for expression in (
+        f"{clause} AND \"class_id\" = 'alpha'",
+        f"\"class_id\" = 'alpha' AND ({clause})",
+        f'({clause}) OR ("valid_to" IS NULL)',
+        f"({clause}) AND (\"names\" LIKE '%depot%')",
+    ):
+        assert layer_tools.saved_valid_time_of(_filtered(expression)) == ""
 
 
 def test_a_historical_layer_re_pointed_by_the_retired_date_is_found():
