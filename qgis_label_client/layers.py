@@ -1237,6 +1237,7 @@ def _describe_symbol_layer(layer) -> stylecapture.SymbolLayerDescription:
     size = None
     size_unit: stylecapture.Unit | str = stylecapture.Unit.MILLIMETRES
     marker_shape = stylecapture.CIRCLE
+    marker_filled = True
     if type_name == "SimpleMarker":
         # size is a DIAMETER -- stylecapture.capture_style halves it into a radius on the
         # way through. Handing the raw number across unconverted is the bug that draws 872
@@ -1245,11 +1246,18 @@ def _describe_symbol_layer(layer) -> stylecapture.SymbolLayerDescription:
         size = layer.size()
         size_unit = _unit_name(layer.sizeUnit())
         marker_shape = _marker_shape_name(layer.shape())
+        marker_filled = bool(QgsSimpleMarkerSymbolLayerBase.shapeIsFilled(layer.shape()))
 
-    # Only a fill has a brush. QgsSimpleMarkerSymbolLayer has no brushStyle() (its fill is
-    # fillColor alone, transparent by alpha), and asking it for one raised, which left every
-    # point layer's style uncapturable. A line has no fill at all.
-    brush_style = _brush_style_name(layer.brushStyle()) if type_name == "SimpleFill" else "solid"
+    # Only a fill has a brush. QgsSimpleMarkerSymbolLayer has no brushStyle(), and asking it
+    # for one raised, which left every point layer's style uncapturable. A marker's fill is
+    # its fillColor() when its shape is filled, and nothing when it is not: QGIS draws a
+    # cross, a line or an arc with no fill and greys out its fill colour, so those read as
+    # "no" -- outline only -- instead of handing the viewer a fill nobody sees in QGIS. A
+    # line has no fill at all.
+    if type_name == "SimpleFill":
+        brush_style = _brush_style_name(layer.brushStyle())
+    else:
+        brush_style = "solid" if marker_filled else "no"
 
     dash_pattern: tuple[float, ...] = ()
     dash_pattern_unit: stylecapture.Unit | str = stylecapture.Unit.MILLIMETRES

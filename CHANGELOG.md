@@ -10,7 +10,9 @@ most recent entries into `metadata.txt` at release time.
 
 - **Publish local layers** can save a point layer's style again. Reading a point symbol
   asked it for a fill brush, which QGIS's point markers do not have, so every point
-  layer's style showed as "Unavailable". Polygon and line styles were not affected.
+  layer's style showed as "Unavailable". Polygon and line styles were not affected. A
+  point drawn as a cross, a line or an arc, which QGIS draws without a fill, is saved
+  without one.
 
 ## [0.3.16] - 2026-11-24
 

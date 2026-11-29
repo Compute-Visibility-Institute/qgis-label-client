@@ -288,10 +288,17 @@ def _layer_with(*layers: FakeSymbolLayer, **kwargs) -> FakeVectorLayer:
     return FakeVectorLayer(FakeSingleSymbolRenderer(FakeSymbol(layers)), **kwargs)
 
 
+#: ``encodeShape``'s spelling of every shape ``shapeIsFilled`` answers False for: QGIS
+#: draws these with no fill at all, whatever fill colour the symbol still holds.
+_UNFILLED_SHAPES = frozenset(
+    {"cross", "cross2", "line", "arrowhead", "half_arc", "third_arc", "quarter_arc"}
+)
+
+
 @pytest.fixture(autouse=True)
 def _stub_stable_encoders(monkeypatch):
     """Stand in for QGIS's own stable string encoders: ``encodeUnit``, ``encodeShape`` and
-    ``getBlendModeEnum``.
+    ``getBlendModeEnum`` -- plus ``shapeIsFilled``, which answers from ``_UNFILLED_SHAPES``.
 
     The design behind this reader confirms none of the three need by-name resolution
     across QGIS versions -- what the reader has to get right is threading their RESULT
@@ -303,7 +310,9 @@ def _stub_stable_encoders(monkeypatch):
     """
     monkeypatch.setattr(layer_tools, "QgsUnitTypes", SimpleNamespace(encodeUnit=lambda u: u))
     monkeypatch.setattr(
-        layer_tools, "QgsSimpleMarkerSymbolLayerBase", SimpleNamespace(encodeShape=lambda s: s)
+        layer_tools,
+        "QgsSimpleMarkerSymbolLayerBase",
+        SimpleNamespace(encodeShape=lambda s: s, shapeIsFilled=lambda s: s not in _UNFILLED_SHAPES),
     )
     monkeypatch.setattr(
         layer_tools, "QgsPainting", SimpleNamespace(getBlendModeEnum=lambda mode: mode)
@@ -420,6 +429,22 @@ def test_a_simple_marker_is_captured_without_asking_for_a_brush_style():
     assert result.style["fill"] == "#f3a6b2"
     assert result.style["stroke"] == "#232323"
     assert result.style["radius"] == pytest.approx(3.78, abs=0.01)
+
+
+def test_a_marker_shape_qgis_draws_unfilled_is_captured_as_outline_only():
+    # QGIS draws a cross with no fill and greys out its fill colour, so the colour still
+    # stored in the symbol is one the analyst neither sees nor can edit. Capturing it as a
+    # fill would draw a pink filled circle in the viewer where QGIS shows a dark cross.
+    layer = FakeSymbolLayer(
+        "SimpleMarker",
+        fillColor=FakeQColor(243, 166, 178, 255),
+        strokeColor=FakeQColor(35, 35, 35, 255),
+        shape="cross",
+    )
+    result = layer_tools.capture_layer_style(_layer_with(layer))
+    assert result.captured
+    assert result.style["fill"] == "#f3a6b200"
+    assert result.style["stroke"] == "#232323"
 
 
 def test_a_marker_with_an_odd_diameter_halves_to_a_half_pixel_radius():
