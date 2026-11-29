@@ -31,6 +31,7 @@ class TransitionError(LabelClientError):
 @dataclass
 class LayerState:
     layer: object
+    name: str
     source: str
     provider: str
     style: object
@@ -48,6 +49,7 @@ class LayerState:
             )
         return cls(
             layer,
+            layer.name(),
             (
                 layer.dataProvider().dataSourceUri()
                 if layer.providerType() == layers.CLASS_PROVIDER
@@ -62,9 +64,11 @@ class LayerState:
         )
 
     def restore(self):
+        # The name too: a re-point drops a [Past date] mark once its new source has no date,
+        # and the restored source asks for that date again.
         layer = self.layer
         layer.setDataSource(
-            self.source, layer.name(), self.provider, QgsDataProvider.ProviderOptions(), False
+            self.source, self.name, self.provider, QgsDataProvider.ProviderOptions(), False
         )
         if not layer.isValid():
             raise TransitionError("Previous provider could not be reopened.")

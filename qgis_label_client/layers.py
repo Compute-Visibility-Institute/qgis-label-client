@@ -741,7 +741,9 @@ def saved_valid_time_of(layer: QgsMapLayer) -> str:
     return unquote(match.group(1)) if match else ""
 
 
-_PAST_DATE_MARK = re.compile(r"\[Past date [^\]]*\] ")
+# Only ever a prefix: the warning says the names "start with" it, and text like it inside a
+# name the analyst chose is theirs, neither proof of a mark nor something to strip.
+_PAST_DATE_MARK = re.compile(r"^\[Past date [^\]]*\] ")
 
 
 def without_past_date_mark(name: str) -> str:
@@ -756,14 +758,14 @@ def mark_past_date(layer: QgsMapLayer, moment: str) -> None:
     what tells the old one apart, after the warning is closed and in a saved project too.
     """
     name = layer.name()
-    if not _PAST_DATE_MARK.search(name):
+    if not _PAST_DATE_MARK.match(name):
         layer.setName(f"[Past date {moment[:10]}] {name}")
 
 
 def unmark_past_date(layer: QgsMapLayer) -> None:
     """Drop the mark from a layer that no longer asks for a past date, e.g. once re-pointed."""
     name = layer.name()
-    if _PAST_DATE_MARK.search(name) and not saved_valid_time_of(layer):
+    if _PAST_DATE_MARK.match(name) and not saved_valid_time_of(layer):
         layer.setName(without_past_date_mark(name))
 
 

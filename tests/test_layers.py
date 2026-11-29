@@ -511,6 +511,29 @@ def test_a_stale_layer_is_marked_once_and_a_re_point_clears_the_mark(monkeypatch
     assert layer.name() == "CVI Points"
 
 
+def test_only_a_mark_at_the_start_of_a_name_counts_or_is_removed():
+    # The warning says the old layers' names start with the mark. The same text inside a
+    # name the analyst chose is theirs: no proof of a mark, and not to be stripped.
+    chosen = "Survey [Past date check] Points"
+    dated = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=True, as_of_date="2026-09-22"), "label", REGISTRY, TRACK
+    )
+    present = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=False, as_of_date=""), "label", REGISTRY, TRACK
+    )
+    stale = _FakeLayer(chosen, LABEL_FIELDS)
+    stale.source = lambda: dated
+    layer_tools.mark_past_date(stale, layer_tools.saved_valid_time_of(stale))
+    assert stale.name() == f"[Past date 2026-09-22] {chosen}"
+    assert layer_tools.without_past_date_mark(stale.name()) == chosen
+    assert layer_tools.without_past_date_mark(chosen) == chosen
+
+    current = _FakeLayer(chosen, LABEL_FIELDS)
+    current.source = lambda: present
+    layer_tools.unmark_past_date(current)
+    assert current.name() == chosen
+
+
 def test_the_instant_rides_on_the_landing_url_because_headers_do_not_arrive():
     """THE regression that made this feature not work at all, guarded.
 

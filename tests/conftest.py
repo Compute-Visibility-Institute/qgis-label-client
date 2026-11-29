@@ -99,6 +99,16 @@ class FakeInterface:
         self.messages.append((item.title, item.text, level))
         self.message_items.append(item)
 
+    # ``message_items`` is what the bar still shows: popping or closing an item removes it.
+    def items(self):
+        return list(self.message_items)
+
+    def popWidget(self, item):  # noqa: N802
+        if item not in self.message_items:
+            return False
+        self.message_items.remove(item)
+        return True
+
     def mapCanvas(self):  # noqa: N802
         return None
 

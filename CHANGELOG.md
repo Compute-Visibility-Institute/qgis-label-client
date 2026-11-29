@@ -22,8 +22,10 @@ most recent entries into `metadata.txt` at release time.
     layers or layer definition files. Opening a project gives one warning for all of its
     layers. The old layers' names now start with "[Past date ...]", so they can be told
     apart from the new copies; re-pointing a layer, such as by switching Environment,
-    removes the mark. Adding such a collection again is no longer skipped because the old
-    layer is still in the project.
+    removes the mark, and the warning is closed, or shown again naming only the layers
+    that still ask for a past date. A re-point that fails and is undone keeps the mark.
+    Adding such a collection again is no longer skipped because the old layer is still in
+    the project.
 
 ## [0.3.16] - 2026-11-24
 

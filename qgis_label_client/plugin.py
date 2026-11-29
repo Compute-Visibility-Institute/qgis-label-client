@@ -30,7 +30,7 @@ from functools import partial
 from typing import Any
 
 from qgis.core import Qgis, QgsApplication, QgsFeedback, QgsProject
-from qgis.gui import QgsMessageBar
+from qgis.gui import QgsMessageBar, QgsMessageBarItem
 from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import (
@@ -159,6 +159,8 @@ class LabelClientPlugin:
         # Layers already named as still filtered by the retired global date, since the
         # project was last cleared, and plugin layers added since the last check.
         self._stale_named: set[str] = set()
+        # Each past-date warning still on the bar, with the ids of the layers it names.
+        self._stale_warnings: list[tuple[object, set[str]]] = []
         self._added_layer_ids: set[str] = set()
         self._added_check_armed = False
         # Between a project read's first layerLoaded and its readProject. That read's own
@@ -415,25 +417,30 @@ class LabelClientPlugin:
         level: Qgis.MessageLevel = Qgis.MessageLevel.Info,
         details: str = "",
         duration: int | None = None,
-    ) -> None:
+        escape: bool = False,
+    ) -> QgsMessageBarItem | None:
         """Push `text` to the message bar; a `duration` of 0 keeps it until dismissed.
 
         Without `duration`, Critical messages stay and the rest use the level's timeout.
+        The bar renders HTML, so `escape` shows free text such as a layer name as written;
+        the trace and the details keep it unescaped. Returns a Warning or Critical message's
+        bar item, so it can be withdrawn.
         """
         bar = self.iface.messageBar()
+        shown = html.escape(text, quote=False) if escape else text
         if level not in (Qgis.MessageLevel.Warning, Qgis.MessageLevel.Critical):
             timeout = -1 if duration is None else duration
             if details:
                 bar.pushMessage(
-                    "CVI Label Client", text, showMore=details, level=level, duration=timeout
+                    "CVI Label Client", shown, showMore=details, level=level, duration=timeout
                 )
             else:
-                bar.pushMessage("CVI Label Client", text, level, timeout)
-            return
+                bar.pushMessage("CVI Label Client", shown, level, timeout)
+            return None
         # Every problem carries its trace, built now while an exception being handled by
         # the caller is still in scope.
         trace = diagnostics.trace_for(text, details, self._trace_context)
-        item = bar.createMessage("CVI Label Client", text)
+        item = bar.createMessage("CVI Label Client", shown)
         if details:
             item.layout().addWidget(
                 diagnostics.details_button("CVI Label Client", text, details, item)
@@ -446,6 +453,7 @@ class LabelClientPlugin:
                 else QgsMessageBar.defaultMessageTimeout(level)
             )
         bar.pushWidget(item, level, duration)
+        return item
 
     def _trace_context(self) -> tuple:
         """Where an error happened. Names the account, never a credential."""
@@ -617,6 +625,10 @@ class LabelClientPlugin:
         self._stale_named.clear()
         self._added_layer_ids.clear()
         self._project_reading = False
+        # The layers they name went with the project: a re-opened one is warned about anew.
+        for item, _ids in self._stale_warnings:
+            self._pop_message(item)
+        self._stale_warnings.clear()
 
     def _warn_saved_valid_time(self, layers=None) -> None:
         """Name layers still filtered by the retired global date, so they can be re-added.
@@ -633,14 +645,23 @@ class LabelClientPlugin:
                 continue
             moment = layer_tools.saved_valid_time_of(layer)
             if moment:
-                name = layer_tools.without_past_date_mark(layer.name())
-                stale.append((name, moment[:10], layer_tools.is_historical(layer)))
                 layer_tools.mark_past_date(layer, moment)
                 self._stale_named.add(layer.id())
-        if not stale:
-            return
-        # Escaped because the message bar renders HTML, and a layer name is free text.
-        named = ", ".join(f"{html.escape(name)} ({moment})" for name, moment, _ in sorted(stale))
+                stale.append(layer)
+        if stale:
+            self._push_stale_warning(stale)
+
+    def _push_stale_warning(self, layers) -> None:
+        """One warning naming `layers`, each still filtered by the retired date, and marked."""
+        stale = sorted(
+            (
+                layer_tools.without_past_date_mark(layer.name()),
+                layer_tools.saved_valid_time_of(layer)[:10],
+                layer_tools.is_historical(layer),
+            )
+            for layer in layers
+        )
+        named = ", ".join(f"{name} ({moment})" for name, moment, _ in stale)
         how = {
             False: "with Add read only layers or Add editable layers",
             True: "with 'Labels as we have known on' in the panel",
@@ -653,14 +674,58 @@ class LabelClientPlugin:
                 f"Add them again, then remove the marked ones: current layers {how[False]},"
                 f" historical layers {how[True]}."
             )
-        self._message(
+        item = self._message(
             "These layers show labels valid on a past date, not current labels: "
             + named
             + ". Their names in the Layers panel now start with [Past date]. "
             + advice,
             Qgis.MessageLevel.Warning,
             duration=0,
+            # The message bar renders HTML, and a layer name is free text.
+            escape=True,
         )
+        self._stale_warnings.append((item, {layer.id() for layer in layers}))
+
+    def _withdraw_resolved_stale_warnings(self) -> None:
+        """Narrow or close past-date warnings once layers they name stop asking for the date.
+
+        A re-point, such as switching Environment, builds the source without the date and
+        drops the mark, and a warning still telling the analyst to add such a layer again
+        would make a duplicate of a current one. Run after every re-point; a layer no longer
+        in the project counts as resolved too. A re-point that was rolled back restores the
+        date and the mark, so its warning stays.
+        """
+        if not self._stale_warnings:
+            return
+        present = QgsProject.instance().mapLayers()
+        kept, narrowed = [], []
+        for item, ids in self._stale_warnings:
+            still = [
+                present[i]
+                for i in sorted(ids)
+                if i in present and layer_tools.saved_valid_time_of(present[i])
+            ]
+            if len(still) == len(ids):
+                kept.append((item, ids))
+                continue
+            # A warning the analyst already closed is not brought back, narrowed or not.
+            if still and self._message_open(item):
+                narrowed.append(still)
+            self._pop_message(item)
+        self._stale_warnings = kept
+        for layers in narrowed:
+            self._push_stale_warning(layers)
+
+    def _message_open(self, item) -> bool:
+        with suppress(RuntimeError):  # Closed already: Qt has deleted the item.
+            return item is not None and item in self.iface.messageBar().items()
+        return False
+
+    def _pop_message(self, item) -> None:
+        if item is None:
+            return
+        with suppress(RuntimeError):  # Closed already: Qt has deleted the item.
+            self.iface.messageBar().popWidget(item)
 
     def _write_class_layer_source(self, layer, element, document):
         """Save local field definitions without rebuilding an active edit buffer."""
@@ -1834,6 +1899,8 @@ class LabelClientPlugin:
             refreshed = layer_tools.refresh_generated_style(layer, self.registry)
             if layer_tools.refresh_generated_captions(layer, self.registry) or refreshed:
                 self.iface.layerTreeView().refreshLayerSymbology(layer.id())
+        # repoint_for above rebuilds a source without the retired date.
+        self._withdraw_resolved_stale_warnings()
 
     # -------------------------------------------------------------------- layers
 
@@ -2167,6 +2234,8 @@ class LabelClientPlugin:
             return None
         finally:
             activity.close()
+            # Committed, the re-pointed layers no longer ask for the retired date.
+            self._withdraw_resolved_stale_warnings()
 
     # --------------------------------------------------- transaction time
 
