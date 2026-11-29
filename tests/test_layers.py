@@ -426,7 +426,7 @@ def _historical(name: str = "believed", echo: object = "@" + MOMENT) -> _FakeLay
 
 def test_a_live_layer_built_with_a_saved_date_is_found_by_its_source():
     saved = _settings(as_of_enabled=True, as_of_date="2026-09-22")
-    layer = _FakeLayer("Optic Fiber Cable Corridor", LABEL_FIELDS)
+    layer = _FakeLayer("Saved layer", LABEL_FIELDS)
     layer.source = lambda: layer_tools.build_layer_uri(saved, "label", REGISTRY, TRACK)
     assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
 
