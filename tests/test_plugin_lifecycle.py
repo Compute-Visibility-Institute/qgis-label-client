@@ -68,6 +68,7 @@ def test_every_attachment_registers_a_teardown(fake_iface):
         "stale date check on added layers",
         "stale date check reset",
         "stale date check during project read",
+        "stale date check on removed layers",
         "stale date check on source changes",
         "menu: connection prompt",
         "menu: Unpushed edits…",
@@ -527,6 +528,30 @@ def test_a_closed_past_date_warning_is_not_shown_again_after_a_re_point(fake_ifa
     plugin._withdraw_resolved_stale_warnings()
     assert _open_past_date_warnings(fake_iface) == []
     assert len(_past_date_warnings(fake_iface)) == 1
+
+
+def test_removing_the_marked_layers_narrows_then_closes_the_past_date_warning(
+    fake_iface, two_stale
+):
+    # The last step of the warning's advice. Left open, it would name layers that are gone.
+    from qgis.core import QgsProject
+
+    plugin, first, second = two_stale
+    project = QgsProject.instance()
+    assert plugin._on_layers_removed in project.layersRemoved.slots
+
+    del project._layers[first.id()]
+    project.layersRemoved.emit([first.id()])
+    (narrowed,) = _open_past_date_warnings(fake_iface)
+    assert "second (2026-08-01)" in narrowed.text
+    assert "first" not in narrowed.text
+    assert first.id() not in plugin._source_watches
+
+    del project._layers[second.id()]
+    project.layersRemoved.emit([second.id()])
+    assert _open_past_date_warnings(fake_iface) == []
+    assert plugin._stale_named == set()
+    assert plugin._source_watches == {}
 
 
 def test_clearing_the_project_closes_its_past_date_warning(fake_iface, two_stale):

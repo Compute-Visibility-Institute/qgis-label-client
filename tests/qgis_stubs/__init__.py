@@ -439,6 +439,7 @@ class QgsProject(Stub):
         super().__init__()
         self.layersAdded = Signal("layersAdded")
         self.layersWillBeRemoved = Signal("layersWillBeRemoved")
+        self.layersRemoved = Signal("layersRemoved")
         self.readProject = Signal("readProject")
         self.cleared = Signal("cleared")
         self.layerLoaded = Signal("layerLoaded")

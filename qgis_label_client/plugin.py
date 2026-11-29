@@ -251,6 +251,11 @@ class LabelClientPlugin:
             "stale date check during project read",
             lambda: project.layerLoaded.disconnect(self._on_project_layer_loaded),
         )
+        project.layersRemoved.connect(self._on_layers_removed)
+        self.teardown.add(
+            "stale date check on removed layers",
+            lambda: project.layersRemoved.disconnect(self._on_layers_removed),
+        )
         # Layers added from now on are watched as they arrive; these were here before.
         self._watch_sources(layer_tools.plugin_layers())
         self.teardown.add("stale date check on source changes", self._unwatch_sources)
@@ -712,6 +717,19 @@ class LabelClientPlugin:
         self._warn_saved_valid_time([layer])
         self._withdraw_resolved_stale_warnings()
 
+    def _on_layers_removed(self, layer_ids) -> None:
+        """Narrow or close past-date warnings that name removed layers.
+
+        Removing the marked layers is the last step of the warning's own advice. Left open,
+        it would go on naming layers that are gone.
+        """
+        for layer_id in layer_ids:
+            # Deleted with the layer, and its connections with it.
+            self._source_watches.pop(layer_id, None)
+            self._stale_named.discard(layer_id)
+        if not self._repointing:  # Otherwise brought up to date when the re-points end.
+            self._withdraw_resolved_stale_warnings()
+
     @contextmanager
     def _own_repoints(self):
         """Around re-points by the plugin: past-date warnings are brought up to date once,
@@ -768,9 +786,9 @@ class LabelClientPlugin:
 
         A re-point, such as switching Environment, builds the source without the date and
         drops the mark, and a warning still telling the analyst to add such a layer again
-        would make a duplicate of a current one. Run after the plugin's re-points and when a
-        layer's source or filter changes; a layer no longer in the project counts as
-        resolved too. A re-point that was rolled back restores the date and the mark, so its
+        would make a duplicate of a current one. Run after the plugin's re-points, when a
+        layer's source or filter changes and when layers are removed; a layer no longer in
+        the project counts as resolved. A re-point that was rolled back restores the date and the mark, so its
         warning stays.
         """
         if not self._stale_warnings:
