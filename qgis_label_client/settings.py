@@ -398,6 +398,20 @@ class PluginSettings:
         self.set("as_of_enabled", value is not None)
         self.set("as_of_date", value.isoformat() if value else "")
 
+    def clear_saved_as_of(self) -> date | None:
+        """Turn off a global valid-time filter saved by an earlier version; return its date.
+
+        The panel no longer has a global valid-time control: dated views carry their own
+        date instead (:func:`~.layers.settings_for_date_view`). A filter saved before that
+        change would still be applied to every live layer, with nothing in the panel to
+        show or clear it, so it is discarded on startup. The date is returned so the
+        analyst can be told what was removed; a corrupt saved date is cleared too.
+        """
+        saved = self.as_of
+        if self.get("as_of_enabled") or str(self.get("as_of_date")).strip():
+            self.set_as_of(None)
+        return saved
+
     @property
     def recorded_at(self) -> str:
         """The instant the historical-view picker should open on, or ``""``.

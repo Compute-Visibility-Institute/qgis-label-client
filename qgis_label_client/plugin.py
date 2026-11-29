@@ -351,6 +351,16 @@ class LabelClientPlugin:
         self.dock.set_api_url(self.settings.api_base_url)
         self.dock.set_remove_unused_fields(self.settings.get("remove_unused_fields_on_import"))
         self.dock.set_startup_prompt(self.settings.get("show_startup_connection"))
+        cleared = self.settings.clear_saved_as_of()
+        if cleared is not None:
+            text = (
+                f"Turned off a date filter ({cleared.isoformat()}) saved by an earlier version"
+                " of this plugin. Label layers you add now show current labels. To see labels"
+                " valid on a past date, use Labels valid on the ground on <Date>."
+            )
+            log(text)
+            self._message(text)
+        self._warn_saved_valid_time()
         self.dock.set_as_of(self.settings.as_of)
         self.dock.set_as_of_mechanism(self.settings.as_of_mechanism.value)
         # A remembered picker value does not imply a historical layer was loaded.
@@ -523,7 +533,30 @@ class LabelClientPlugin:
     def _on_project_read(self, *_args):
         for layer in layer_tools.plugin_layers():
             layer_tools.refresh_plugin_layer_title(layer)
+        self._warn_saved_valid_time()
         self._refresh_access()
+
+    def _warn_saved_valid_time(self) -> None:
+        """Name live layers still filtered by the retired global date, so they can be re-added.
+
+        Clearing the setting cannot reach a layer's saved source, and such a layer looks
+        like any current layer while hiding every label valid only after that date.
+        """
+        stale = {
+            layer.name(): layer_tools.saved_valid_time_of(layer)
+            for layer in layer_tools.plugin_layers()
+            if layer_tools.saved_valid_time_of(layer)
+        }
+        if not stale:
+            return
+        named = ", ".join(f"{name} ({moment[:10]})" for name, moment in sorted(stale.items()))
+        self._message(
+            "These layers show labels valid on a past date, not current labels: "
+            + named
+            + ". Remove them and add them again with Add read only layers or Add editable"
+            " layers.",
+            Qgis.MessageLevel.Warning,
+        )
 
     def _write_class_layer_source(self, layer, element, document):
         """Save local field definitions without rebuilding an active edit buffer."""

@@ -48,8 +48,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import replace
+from urllib.parse import unquote
 
 from qgis.core import (
     Qgis,
@@ -708,6 +710,23 @@ def settings_for_date_view(layer: QgsMapLayer, settings: PluginSettings) -> Plug
             "as_of_mechanism": AsOfMechanism.DATETIME.value,
         },
     )
+
+
+_DATETIME_QUERY = re.compile(r"[?&]datetime=([^&'\s]+)")
+
+
+def saved_valid_time_of(layer: QgsMapLayer) -> str:
+    """The ground date a live layer still requests, or ``""`` when it shows the present.
+
+    Only the retired global valid-time filter put ``datetime`` on a live layer's landing
+    URL; dated views carry it by design and historical layers pin recorded time instead,
+    so both are excluded. Such a layer keeps the date in its saved source after the
+    setting is cleared, which is why it has to be found and named.
+    """
+    if is_date_view(layer) or is_historical(layer):
+        return ""
+    match = _DATETIME_QUERY.search(layer.source())
+    return unquote(match.group(1)) if match else ""
 
 
 def historical_layers(project: QgsProject | None = None) -> list[QgsVectorLayer]:

@@ -161,6 +161,42 @@ class _FakeLayer:
         return self.properties.get(key, default)
 
 
+def test_startup_turns_off_a_date_saved_by_the_retired_global_filter(fake_iface):
+    from qgis_label_client.settings import PluginSettings
+
+    PluginSettings().set_as_of(date(2026, 9, 22))
+    plugin = _plugin(fake_iface)
+    try:
+        assert plugin.settings.as_of is None
+        assert plugin.dock.as_of() is None
+        assert any(
+            "2026-09-22" in text and "current labels" in text for _, text, _ in fake_iface.messages
+        )
+    finally:
+        plugin.unload()
+
+
+def test_opening_a_project_names_live_layers_still_asking_for_a_past_date(fake_iface, monkeypatch):
+    plugin = _plugin(fake_iface)
+    stale = _FakeLayer([])
+    stale.source = lambda: (
+        "url='https://api.example.org/?track=t&datetime=2026-09-22T00%3A00%3A00Z'"
+    )
+    current = _FakeLayer([])
+    current.name = lambda: "current"
+    current.source = lambda: "url='https://api.example.org/?track=t'"
+    monkeypatch.setattr(layer_tools, "plugin_layers", lambda *_: [stale, current])
+    monkeypatch.setattr(layer_tools, "refresh_plugin_layer_title", lambda _layer: None)
+    try:
+        plugin._on_project_read()
+        warnings = [text for _, text, _ in fake_iface.messages if "past date" in text]
+        assert len(warnings) == 1
+        assert "fake (2026-09-22)" in warnings[0]
+        assert "current" not in warnings[0].replace("current labels", "")
+    finally:
+        plugin.unload()
+
+
 def _plugin(fake_iface) -> LabelClientPlugin:
     plugin = LabelClientPlugin(fake_iface)
     plugin.initGui()

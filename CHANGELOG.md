@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Fixed
+
+- **Add read only layers** and **Add editable layers** show current labels again for
+  anyone who once set a date in an earlier version's global date filter. That version's
+  control is gone, but the saved date was still sent with every new layer. The panel could
+  not show it or turn it off, so labels valid only after that date were missing. The
+  date was also shown in the "Labels valid on the ground" picker.
+  - The saved date is now turned off when QGIS starts, and the message bar says which
+    date was removed.
+  - Layers already in a project that still ask for a past date are named in a warning
+    when the project opens, so they can be removed and added again.
+
 ## [0.3.16] - 2026-11-24
 
 ### Added

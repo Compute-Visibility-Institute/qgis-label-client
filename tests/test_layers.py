@@ -424,6 +424,32 @@ def _historical(name: str = "believed", echo: object = "@" + MOMENT) -> _FakeLay
     return layer
 
 
+def test_a_live_layer_built_with_a_saved_date_is_found_by_its_source():
+    saved = _settings(as_of_enabled=True, as_of_date="2026-09-22")
+    layer = _FakeLayer("Optic Fiber Cable Corridor", LABEL_FIELDS)
+    layer.source = lambda: layer_tools.build_layer_uri(saved, "label", REGISTRY, TRACK)
+    assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
+
+
+def test_current_layers_dated_views_and_historical_layers_are_not_reported():
+    # Settings share one store, as in QGIS, so each URI is built with its date stated.
+    dated = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=True, as_of_date="2026-09-22"), "label", REGISTRY, TRACK
+    )
+    present = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=False, as_of_date=""), "label", REGISTRY, TRACK
+    )
+    current = _FakeLayer("current", LABEL_FIELDS)
+    current.source = lambda: present
+    ground = _FakeLayer("ground date", LABEL_FIELDS)
+    ground.properties[layer_tools.DATE_VIEW_PROPERTY] = True
+    ground.source = lambda: dated
+    believed = _historical()
+    believed.source = lambda: dated
+    for layer in (current, ground, believed):
+        assert layer_tools.saved_valid_time_of(layer) == ""
+
+
 def test_the_instant_rides_on_the_landing_url_because_headers_do_not_arrive():
     """THE regression that made this feature not work at all, guarded.
 
