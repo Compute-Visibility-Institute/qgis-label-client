@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
+from qgis_stubs import Signal
 
 from qgis_label_client.plugin import MENU_NAME, LabelClientPlugin
 
@@ -67,6 +68,7 @@ def test_every_attachment_registers_a_teardown(fake_iface):
         "stale date check on added layers",
         "stale date check reset",
         "stale date check during project read",
+        "stale date check on source changes",
         "menu: connection prompt",
         "menu: Unpushed edits…",
         "pending layer additions",
@@ -154,6 +156,8 @@ class _FakeLayer:
         self._fields = [_Field(n) for n in field_names]
         self.properties = dict(properties or {})
         self._name = "fake"
+        self.dataSourceChanged = Signal("dataSourceChanged")
+        self.subsetStringChanged = Signal("subsetStringChanged")
 
     def fields(self):
         return self._fields
@@ -373,12 +377,16 @@ def _open_past_date_warnings(fake_iface) -> list:
     return [item for item in fake_iface.message_items if "past date, not current" in item.text]
 
 
+_CURRENT_SOURCE = "url='https://api.example.org/?track=t'"
+
+
 def _re_point(*layers):
     """A transition that re-points `layers` at a source without the retired date."""
 
     def transition(*_args):
         for layer in layers:
-            layer.source = lambda: "url='https://api.example.org/?track=t'"
+            layer.source = lambda: _CURRENT_SOURCE
+            layer.dataSourceChanged.emit()  # As setDataSource does.
             layer_tools.unmark_past_date(layer)
         return len(layers)
 
@@ -391,13 +399,94 @@ def two_stale(fake_iface, monkeypatch):
     from qgis.core import QgsProject
 
     plugin = _plugin(fake_iface)
+    project = QgsProject.instance()
     first, second = _stale("2026-09-22", "first"), _stale("2026-08-01", "second")
-    QgsProject.instance()._layers.update({first.id(): first, second.id(): second})
+    project._layers.update({first.id(): first, second.id(): second})
     monkeypatch.setattr(layer_tools, "plugin_layers", lambda *_: [first, second])
     monkeypatch.setattr(layer_tools, "refresh_plugin_layer_title", lambda _layer: None)
+    # As a project read: its layers are watched as they arrive, then named once it is read.
+    # Called directly: the project's other listeners expect real layers.
+    project.layerLoaded.emit(0, 2)
+    plugin._on_layers_added([first, second])
     plugin._on_project_read()
     try:
         yield plugin, first, second
+    finally:
+        plugin.unload()
+
+
+def test_taking_the_date_off_by_hand_drops_the_mark_and_narrows_the_warning(fake_iface, two_stale):
+    # Layer > Filter... or Change Data Source, not a re-point by the plugin. Left as they
+    # were, the mark and the warning would say to remove a layer showing current labels.
+    plugin, first, second = two_stale
+    stale_source = first.source
+
+    first.source = lambda: _CURRENT_SOURCE
+    first.subsetStringChanged.emit()
+    assert first.name() == "first"
+    (narrowed,) = _open_past_date_warnings(fake_iface)
+    assert "second (2026-08-01)" in narrowed.text
+    assert "first" not in narrowed.text
+
+    second.source = lambda: _CURRENT_SOURCE
+    second.dataSourceChanged.emit()
+    assert second.name() == "second"
+    assert _open_past_date_warnings(fake_iface) == []
+
+    # Put back by hand, the date is named and marked again.
+    first.source = stale_source
+    first.dataSourceChanged.emit()
+    assert first.name() == "[Past date 2026-09-22] first"
+    (again,) = _open_past_date_warnings(fake_iface)
+    assert "first (2026-09-22)" in again.text
+
+    plugin.unload()
+    for layer in (first, second):
+        assert layer.dataSourceChanged.slots == []
+        assert layer.subsetStringChanged.slots == []
+
+
+def test_a_rolled_back_re_point_leaves_its_warning_open_and_unchanged(
+    fake_iface, monkeypatch, two_stale
+):
+    # Each step of the transition changes the source. Checked step by step, the warning
+    # would be closed at the re-point and pushed again at the rollback.
+    from qgis_label_client import plugin as plugin_module
+    from qgis_label_client.transitions import TransitionError
+
+    plugin, first, _second = two_stale
+    (original,) = _open_past_date_warnings(fake_iface)
+    stale_source, stale_name = first.source, first.name()
+
+    def rolled_back(*args):
+        _re_point(first)(*args)
+        first.source = stale_source
+        first.setName(stale_name)
+        first.dataSourceChanged.emit()
+        raise TransitionError("View change failed; the previous view was retained.")
+
+    monkeypatch.setattr(plugin_module, "transition", rolled_back)
+    plugin._transition_layers([first], {}, None)
+    assert _open_past_date_warnings(fake_iface) == [original]
+    assert len(_past_date_warnings(fake_iface)) == 1
+    assert first.name() == "[Past date 2026-09-22] first"
+
+
+def test_opening_a_project_unmarks_a_layer_that_no_longer_asks_for_a_past_date(
+    fake_iface, monkeypatch
+):
+    # Saved after its date was taken off outside this version: by hand, or by an earlier
+    # version re-pointing it, which left the mark.
+    plugin = _plugin(fake_iface)
+    current = _FakeLayer([], {layer_tools.COLLECTION_PROPERTY: "label"})
+    current.setName("[Past date 2026-09-22] Alpha")
+    current.source = lambda: _CURRENT_SOURCE
+    monkeypatch.setattr(layer_tools, "plugin_layers", lambda *_: [current])
+    monkeypatch.setattr(layer_tools, "refresh_plugin_layer_title", lambda _layer: None)
+    try:
+        plugin._on_project_read()
+        assert current.name() == "Alpha"
+        assert _past_date_warnings(fake_iface) == []
     finally:
         plugin.unload()
 

@@ -19,14 +19,17 @@ most recent entries into `metadata.txt` at release time.
     they can be added again and the old ones removed. This covers both ways the old
     filter could be sent (the standard date parameter and the CQL2 filter), historical
     layers it was applied to, and layers that arrive in a project later, such as pasted
-    layers or layer definition files. A filter set by hand in Layer > Filter... is not
-    mistaken for the old one. Opening a project gives one warning for all of its
-    layers. The old layers' names now start with "[Past date ...]", so they can be told
-    apart from the new copies; re-pointing a layer, such as by switching Environment,
-    removes the mark, and the warning is closed, or shown again naming only the layers
-    that still ask for a past date. A re-point that fails and is undone keeps the mark.
-    Adding such a collection again is no longer skipped because the old layer is still in
-    the project.
+    layers or layer definition files. It also covers an old filter with conditions added
+    by hand in Layer > Filter..., which still hides those labels. A filter that puts the
+    old date under an OR or a NOT is left alone. Opening a project gives one warning for
+    all of its layers. The old layers' names now start with "[Past date ...]", so they
+    can be told apart from the new copies. The mark is removed, and the warning is closed
+    or shown again naming only the layers that still ask for a past date, once a layer
+    stops asking for it: re-pointed, such as by switching Environment, or with the date
+    taken off by hand in Layer > Filter... or Change Data Source. A mark saved on a layer
+    that no longer asks for a past date is removed when the project opens. A re-point
+    that fails and is undone keeps the mark. Adding such a collection again is no longer
+    skipped because the old layer is still in the project.
 
 ## [0.3.16] - 2026-11-24
 

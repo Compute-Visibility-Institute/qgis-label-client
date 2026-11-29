@@ -25,7 +25,7 @@ import html
 import os
 import time
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import partial
 from typing import Any
 
@@ -166,6 +166,10 @@ class LabelClientPlugin:
         # Between a project read's first layerLoaded and its readProject. That read's own
         # scan names its layers, so the added-layer check stays out of the way meanwhile.
         self._project_reading = False
+        # Plugin layer id -> the slot that re-checks it when its source or filter changes,
+        # and how many of the plugin's own re-points are under way, which check at the end.
+        self._source_watches: dict[str, Callable[[], None]] = {}
+        self._repointing = 0
 
         # --- sign-in state ---------------------------------------------------
         #
@@ -247,6 +251,9 @@ class LabelClientPlugin:
             "stale date check during project read",
             lambda: project.layerLoaded.disconnect(self._on_project_layer_loaded),
         )
+        # Layers added from now on are watched as they arrive; these were here before.
+        self._watch_sources(layer_tools.plugin_layers())
+        self.teardown.add("stale date check on source changes", self._unwatch_sources)
         # Last, because it reads the settings this just restored. A profile whose token
         # expired while QGIS was closed arms a zero-delay timer and renews itself before
         # the analyst touches anything.
@@ -588,20 +595,21 @@ class LabelClientPlugin:
         self._project_reading = True
 
     def _on_layers_added(self, layers) -> None:
-        """Queue added plugin layers for the stale-date check: a .qlr, a paste, an embed.
+        """Watch added plugin layers and queue them for the stale-date check: a .qlr, a
+        paste, an embed.
 
-        Not during a project read: its readProject scan names every layer in one warning.
-        A deferred check would not wait for that, because a class layer's provider runs a
-        nested event loop while the read builds it, and that loop fires pending timers --
-        one warning per layer. Otherwise checked on the next turn of the event loop, so the
-        layers of one paste or one layer definition file share a warning.
+        Watched at once, during a project read too, so a later change of filter or source
+        is seen. Not checked during a read: its readProject scan names every layer in one
+        warning. A deferred check would not wait for that, because a class layer's provider
+        runs a nested event loop while the read builds it, and that loop fires pending
+        timers -- one warning per layer. Otherwise checked on the next turn of the event
+        loop, so the layers of one paste or one layer definition file share a warning.
         """
-        if self._project_reading:
+        added = [layer for layer in layers if layer_tools.is_plugin_layer(layer)]
+        self._watch_sources(added)
+        if self._project_reading or not added:
             return
-        ids = {layer.id() for layer in layers if layer_tools.is_plugin_layer(layer)}
-        if not ids:
-            return
-        self._added_layer_ids |= ids
+        self._added_layer_ids |= {layer.id() for layer in added}
         if not self._added_check_armed:
             self._added_check_armed = True
             QTimer.singleShot(0, self._check_added_layers)
@@ -624,6 +632,9 @@ class LabelClientPlugin:
         """
         self._stale_named.clear()
         self._added_layer_ids.clear()
+        # Those layers were deleted, and their connections with them. A re-opened project
+        # brings back the same layer ids, which must be watched again.
+        self._source_watches.clear()
         self._project_reading = False
         # The layers they name went with the project: a re-opened one is warned about anew.
         for item, _ids in self._stale_warnings:
@@ -635,21 +646,87 @@ class LabelClientPlugin:
 
         Clearing the setting cannot reach a layer's saved source, and such a layer looks
         like any other while hiding every label valid only after that date. Each layer is
-        named once per project: the check runs at startup, on project read and for added
-        layers, and a project read adds its layers too. Each is also marked by name, because
-        the advice puts a fresh copy beside it under the same name until it is removed.
+        named once per project: the check runs at startup, on project read, for added
+        layers and when a layer's source or filter changes, and a project read adds its
+        layers too. Each is also marked by name, because the advice puts a fresh copy beside
+        it under the same name until it is removed.
+
+        A checked layer that no longer asks for the date loses its mark, or the mark would
+        say to remove a layer that now shows current labels. The date can go without a
+        re-point by this version: by hand in Layer > Filter... or Change Data Source, or by
+        an earlier version re-pointing the layer before the project was saved.
         """
         stale = []
         for layer in layer_tools.plugin_layers() if layers is None else layers:
+            moment = layer_tools.saved_valid_time_of(layer)
+            if not moment:
+                layer_tools.unmark_past_date(layer)
+                # Named afresh if it ever asks for the date again.
+                self._stale_named.discard(layer.id())
+                continue
             if layer.id() in self._stale_named:
                 continue
-            moment = layer_tools.saved_valid_time_of(layer)
-            if moment:
-                layer_tools.mark_past_date(layer, moment)
-                self._stale_named.add(layer.id())
-                stale.append(layer)
+            layer_tools.mark_past_date(layer, moment)
+            self._stale_named.add(layer.id())
+            stale.append(layer)
         if stale:
             self._push_stale_warning(stale)
+
+    def _watch_sources(self, layers) -> None:
+        """Re-check each of `layers` when its source or filter changes, outside re-points.
+
+        Layer > Filter... changes only the subset string, and Change Data Source only the
+        source, so both are watched.
+        """
+        for layer in layers:
+            if layer.id() in self._source_watches:
+                continue
+            check = partial(self._on_layer_source_changed, layer.id())
+            layer.dataSourceChanged.connect(check)
+            layer.subsetStringChanged.connect(check)
+            self._source_watches[layer.id()] = check
+
+    def _unwatch_sources(self) -> None:
+        present = QgsProject.instance().mapLayers()
+        for layer_id, check in self._source_watches.items():
+            # A layer gone from the project was deleted, and its connections with it.
+            layer = present.get(layer_id)
+            if layer is None:
+                continue
+            for signal in (layer.dataSourceChanged, layer.subsetStringChanged):
+                with suppress(RuntimeError, TypeError):
+                    signal.disconnect(check)
+        self._source_watches.clear()
+
+    def _on_layer_source_changed(self, layer_id: str) -> None:
+        """Bring a changed layer's mark and the past-date warnings up to date.
+
+        Skipped during the plugin's own re-points, which bring them up to date once they
+        end, and during a project read, whose readProject scan checks every layer.
+        """
+        if self._repointing or self._project_reading:
+            return
+        layer = QgsProject.instance().mapLayers().get(layer_id)
+        if layer is None:
+            return
+        self._warn_saved_valid_time([layer])
+        self._withdraw_resolved_stale_warnings()
+
+    @contextmanager
+    def _own_repoints(self):
+        """Around re-points by the plugin: past-date warnings are brought up to date once,
+        when the outermost ends.
+
+        A transition can re-point a layer and then roll it back, which restores its date and
+        its mark. Checked at each step, its warning would be closed and pushed again.
+        """
+        self._repointing += 1
+        try:
+            yield
+        finally:
+            self._repointing -= 1
+            if not self._repointing:
+                self._withdraw_resolved_stale_warnings()
 
     def _push_stale_warning(self, layers) -> None:
         """One warning naming `layers`, each still filtered by the retired date, and marked."""
@@ -691,9 +768,10 @@ class LabelClientPlugin:
 
         A re-point, such as switching Environment, builds the source without the date and
         drops the mark, and a warning still telling the analyst to add such a layer again
-        would make a duplicate of a current one. Run after every re-point; a layer no longer
-        in the project counts as resolved too. A re-point that was rolled back restores the
-        date and the mark, so its warning stays.
+        would make a duplicate of a current one. Run after the plugin's re-points and when a
+        layer's source or filter changes; a layer no longer in the project counts as
+        resolved too. A re-point that was rolled back restores the date and the mark, so its
+        warning stays.
         """
         if not self._stale_warnings:
             return
@@ -708,6 +786,8 @@ class LabelClientPlugin:
             if len(still) == len(ids):
                 kept.append((item, ids))
                 continue
+            # Named afresh if they ever ask for the date again.
+            self._stale_named -= ids - {layer.id() for layer in still}
             # A warning the analyst already closed is not brought back, narrowed or not.
             if still and self._message_open(item):
                 narrowed.append(still)
@@ -1762,7 +1842,10 @@ class LabelClientPlugin:
         self.dock.set_tracks(self.tracks, self.settings.track)
         selected = self.current_track()
         style_track = result.get("registry_track", selected.name if selected else "")
-        self._apply_current_catalog(stored, style_track)
+        # repoint_for and repair_track_auth re-point layers in there, and repoint_for
+        # builds the new source without the retired date.
+        with self._own_repoints():
+            self._apply_current_catalog(stored, style_track)
         self.dock.set_connected(True)
         self._refresh_track_banner()
         self._refresh_recorded_bounds()
@@ -1899,8 +1982,6 @@ class LabelClientPlugin:
             refreshed = layer_tools.refresh_generated_style(layer, self.registry)
             if layer_tools.refresh_generated_captions(layer, self.registry) or refreshed:
                 self.iface.layerTreeView().refreshLayerSymbology(layer.id())
-        # repoint_for above rebuilds a source without the retired date.
-        self._withdraw_resolved_stale_warnings()
 
     # -------------------------------------------------------------------- layers
 
@@ -2222,20 +2303,21 @@ class LabelClientPlugin:
         """One foreground activity owns the complete change, including rollback."""
         activity = self.activities.begin()
         try:
-            return transition(
-                targets,
-                self.settings,
-                changes,
-                registry if registry is not None else self.registry,
-                track,
-            )
+            # Committed, the re-pointed layers no longer ask for the retired date; rolled
+            # back, they still do.
+            with self._own_repoints():
+                return transition(
+                    targets,
+                    self.settings,
+                    changes,
+                    registry if registry is not None else self.registry,
+                    track,
+                )
         except TransitionError as exc:
             self._fail(str(exc))
             return None
         finally:
             activity.close()
-            # Committed, the re-pointed layers no longer ask for the retired date.
-            self._withdraw_resolved_stale_warnings()
 
     # --------------------------------------------------- transaction time
 

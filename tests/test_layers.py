@@ -467,15 +467,39 @@ def test_the_cql2_date_is_found_before_the_clauses_the_plugin_ands_after_it():
         assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
 
 
-def test_a_filter_the_analyst_wrote_around_a_date_clause_is_not_the_retired_date():
-    # QGIS keeps a Layer > Filter... expression in the same `filter` the plugin wrote to,
-    # so a clause of the plugin's shape inside the analyst's own filter is theirs.
+def test_a_filter_the_analyst_added_conditions_to_still_asks_for_the_retired_date():
+    # Layer > Filter... edits the same `filter` and opens on the plugin's clause, so adding a
+    # condition there is the usual edit. The layer still hides labels valid after the date,
+    # and adding its collection again must not be skipped.
     clause = asof.cql2_filter(date(2026, 1, 1))
+    canary = tracks.canary_filter(TRACK)
     for expression in (
         f"{clause} AND \"class_id\" = 'alpha'",
         f"\"class_id\" = 'alpha' AND ({clause})",
-        f'({clause}) OR ("valid_to" IS NULL)',
         f"({clause}) AND (\"names\" LIKE '%depot%')",
+        f"{expressions.all_of(clause, canary)} and \"class_id\" = 'alpha'",
+        f"(({clause})) AND (\"class_id\" = 'alpha' AND \"names\" <> '')",
+        # An OR or a bracket inside a string or a quoted name is text, not structure.
+        f"({clause}) AND (\"names\" LIKE '% or (%')",
+        f"({clause}) AND (\"or (\" = 'x')",
+    ):
+        assert layer_tools.saved_valid_time_of(_filtered(expression)).startswith("2026-01-01")
+
+
+def test_a_date_clause_under_an_or_or_a_not_is_the_analysts_own_filter():
+    # There the clause no longer holds the layer to that date.
+    clause = asof.cql2_filter(date(2026, 1, 1))
+    lower, upper = clause.split(" AND ", 1)
+    later_upper = asof.cql2_filter(date(2026, 2, 1)).split(" AND ", 1)[1]
+    for expression in (
+        f'({clause}) OR ("valid_to" IS NULL)',
+        f"\"class_id\" = 'alpha' OR {clause}",
+        f"NOT ({clause})",
+        f"({clause} OR \"class_id\" = 'alpha') AND \"names\" <> ''",
+        f"NOT {lower} AND {upper}",
+        # Half of the clause, or its halves at two different instants.
+        lower,
+        f"{lower} AND {later_upper}",
     ):
         assert layer_tools.saved_valid_time_of(_filtered(expression)) == ""
 

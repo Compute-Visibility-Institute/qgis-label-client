@@ -715,25 +715,106 @@ def settings_for_date_view(layer: QgsMapLayer, settings: PluginSettings) -> Plug
 
 
 _DATETIME_QUERY = re.compile(r"[?&]datetime=(?P<moment>[^&'\s]+)")
-# A single quote inside a saved source: QgsDataSourceUri may have escaped the ones inside a
-# value with a backslash on the way.
-_Q = r"\\?'"
+# Where a saved source's `filter` value starts, and the quote that ends it: the one before
+# the next `key=` parameter or the end. QgsDataSourceUri escapes the quotes inside a value
+# with a backslash, but a source written without that escaping still reads.
+_FILTER_START = re.compile(r"(?:^|\s)filter='")
+_VALUE_END = re.compile(r"'(?=\s+[\w:.-]+=|\s*$)")
+_AND = re.compile(r"(?<!\w)AND(?!\w)", re.IGNORECASE)
+_OR = re.compile(r"(?<!\w)OR(?!\w)", re.IGNORECASE)
 _COLUMN = r'"(?:[^"]|"")+"'
-# The clause :func:`.core.asof.cql2_filter` writes.
-_AS_OF_CLAUSE = (
-    rf"{_COLUMN}\s*<=\s*{_Q}(?P<moment>\d{{4}}-\d{{2}}-\d{{2}}T[^'\\]*){_Q}\s+AND\s+"
-    rf"\((?P<upper>{_COLUMN})\s+IS\s+NULL\s+OR\s+(?P=upper)\s*>\s*{_Q}(?P=moment){_Q}\)"
-)
-# The clauses the plugin has ANDed after it: the track canary, bare and later inside
-# coalesce(), and the geometry family of a split mixed collection.
-_OWN_CLAUSE = rf"(?:{_COLUMN}|coalesce\({_COLUMN},\s*{_Q}{_Q}\))\s*=\s*{_Q}[^'\\]*{_Q}"
-# The whole `filter` as the plugin wrote it: the clause alone, or bracketed first with
-# :func:`.core.expressions.all_of`. QGIS keeps a Layer > Filter... expression in this same
-# parameter, so a clause of this shape anywhere else is part of the analyst's own filter.
-_CQL2_AS_OF = re.compile(
-    rf"(?:^|\s)filter='(?P<wrapped>\()?{_AS_OF_CLAUSE}"
-    rf"(?(wrapped)\)(?:\s+AND\s+\({_OWN_CLAUSE}\))+)'(?=\s|$)"
-)
+_MOMENT = r"'(?P<moment>\d{4}-\d{2}-\d{2}T[^']*)'"
+# The two halves of the clause :func:`.core.asof.cql2_filter` writes, each one conjunct of
+# the filter once its brackets are off.
+_FROM_BOUND = re.compile(rf"{_COLUMN}\s*<=\s*{_MOMENT}")
+_TO_BOUND = re.compile(rf"(?P<upper>{_COLUMN})\s+IS\s+NULL\s+OR\s+(?P=upper)\s*>\s*{_MOMENT}")
+
+
+def _filter_of(source: str) -> str:
+    """The ``filter`` expression of a saved data source, unescaped, or ``""``."""
+    start = _FILTER_START.search(source)
+    if start is None:
+        return ""
+    chars, i = [], start.end()
+    while i < len(source):
+        if source[i] == "\\" and i + 1 < len(source):
+            chars.append(source[i + 1])
+            i += 2
+            continue
+        if source[i] == "'" and _VALUE_END.match(source, i):
+            break
+        chars.append(source[i])
+        i += 1
+    return "".join(chars)
+
+
+def _unquoted(expression: str) -> Iterable[tuple[int, int]]:
+    """Each position in a QGIS expression outside its strings and quoted names, with the
+    bracket depth around it -- a bracket counts as outside the pair it opens or closes."""
+    depth, quote, escaped = 0, "", False
+    for i, char in enumerate(expression):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+            continue
+        if char in "'\"":
+            quote = char
+            continue
+        if char == ")":
+            depth -= 1
+        yield i, depth
+        if char == "(":
+            depth += 1
+
+
+def _split(expression: str, keyword: re.Pattern[str]) -> list[str]:
+    """`expression` cut at each `keyword` outside its brackets, strings and quoted names."""
+    parts, start = [], 0
+    for i, depth in _unquoted(expression):
+        match = keyword.match(expression, i) if depth == 0 and i >= start else None
+        if match:
+            parts.append(expression[start:i].strip())
+            start = match.end()
+    parts.append(expression[start:].strip())
+    return parts
+
+
+def _unbracketed(expression: str) -> str:
+    """`expression` without the brackets around the whole of it, however many pairs."""
+    expression = expression.strip()
+    while expression.startswith("("):
+        outside = [i for i, depth in _unquoted(expression) if depth == 0]
+        if outside != [0, len(expression) - 1]:
+            break
+        expression = expression[1:-1].strip()
+    return expression
+
+
+def _conjuncts(expression: str) -> list[str]:
+    """The parts of a QGIS expression that a feature must each pass to pass the whole.
+
+    Its top-level AND operands, with brackets taken off and bracketed ANDs opened up. AND
+    binds tighter than OR, so an expression with an OR at its top level is one part, and so
+    is a NOT, which applies to what follows it.
+    """
+    expression = _unbracketed(expression)
+    if len(_split(expression, _OR)) == 1:
+        parts = _split(expression, _AND)
+        if len(parts) > 1:
+            return [conjunct for part in parts for conjunct in _conjuncts(part)]
+    return [expression]
+
+
+def _cql2_as_of(expression: str) -> str:
+    """The instant of a :func:`.core.asof.cql2_filter` clause ANDed into `expression`."""
+    conjuncts = _conjuncts(expression)
+    since = {m.group("moment") for m in map(_FROM_BOUND.fullmatch, conjuncts) if m}
+    until = {m.group("moment") for m in map(_TO_BOUND.fullmatch, conjuncts) if m}
+    return min(since & until, default="")
 
 
 def saved_valid_time_of(layer: QgsMapLayer) -> str:
@@ -747,18 +828,21 @@ def saved_valid_time_of(layer: QgsMapLayer) -> str:
     its saved source after the setting is cleared, which is why it has to be found and
     named.
 
-    The clause counts only as the whole ``filter`` the plugin wrote, alone or first before
-    its own canary and geometry-family clauses. That parameter also holds whatever the
-    analyst sets in Layer > Filter..., and a filter of theirs that merely contains a clause
-    of this shape is theirs: renaming that layer and telling them to re-add it would be
-    wrong. Only a character-for-character copy of the plugin's filter still matches, and
-    nothing in the source can tell that one apart.
+    The clause counts wherever the whole ``filter`` ANDs it in: alone, bracketed before the
+    plugin's own canary and geometry-family clauses, or beside conditions the analyst added
+    in Layer > Filter..., which edits this same parameter and opens on the plugin's clause.
+    Whatever else such a filter asks, the layer still hides every label valid only after
+    that date, and keeping it out of the already-loaded check is what lets the collection
+    be added again. Under an OR or a NOT the clause no longer holds the layer to that date,
+    so that filter is the analyst's own and the layer is left alone.
     """
     if is_date_view(layer):
         return ""
     source = layer.source()
-    match = _DATETIME_QUERY.search(source) or _CQL2_AS_OF.search(source)
-    return unquote(match.group("moment")) if match else ""
+    match = _DATETIME_QUERY.search(source)
+    if match:
+        return unquote(match.group("moment"))
+    return _cql2_as_of(_filter_of(source))
 
 
 # Only ever a prefix: the warning says the names "start with" it, and text like it inside a
