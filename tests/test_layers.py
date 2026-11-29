@@ -9,15 +9,17 @@ collection carries the same ``label_id`` and ``class_id`` as the label collectio
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from qgis_label_client import layers as layer_tools
+from qgis_label_client.core import asof, expressions, tracks
 from qgis_label_client.core.errors import BackendError, MixedGeometryError
 from qgis_label_client.core.registry import parse_registry
+from qgis_label_client.core.uri import build_oapif_uri
 
 REGISTRY = parse_registry({"classes": [{"class_id": "alpha", "label_en": "Alpha"}]})
 
@@ -422,6 +424,173 @@ def _historical(name: str = "believed", echo: object = "@" + MOMENT) -> _FakeLay
     values[ASOF_FIELDS.index("recorded_at")] = echo
     layer.rows = [_Feature(values)]
     return layer
+
+
+def test_a_live_layer_built_with_a_saved_date_is_found_by_its_source():
+    saved = _settings(as_of_enabled=True, as_of_date="2026-09-22")
+    layer = _FakeLayer("Saved layer", LABEL_FIELDS)
+    layer.source = lambda: layer_tools.build_layer_uri(saved, "label", REGISTRY, TRACK)
+    assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
+
+
+def test_a_live_layer_built_with_the_cql2_date_mechanism_is_found_by_its_filter():
+    # That mechanism put the date in the source's filter, and left the URL without one.
+    saved = _settings(as_of_enabled=True, as_of_date="2026-09-22", as_of_mechanism="cql2")
+    uri = layer_tools.build_layer_uri(saved, "label", REGISTRY, TRACK)
+    assert "datetime=" not in uri
+    escaped = _FakeLayer("Saved layer", LABEL_FIELDS)
+    escaped.source = lambda: uri
+    bare = _FakeLayer("Saved layer", LABEL_FIELDS)
+    bare.source = lambda: "filter='" + asof.cql2_filter(date(2026, 9, 22)) + "'"
+    for layer in (escaped, bare):
+        assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
+
+
+def _filtered(expression: str) -> _FakeLayer:
+    layer = _FakeLayer("Survey", TRACKED_FIELDS)
+    uri = build_oapif_uri(
+        landing_url="https://api.example.org/oapif/", collection_id="label", cql_filter=expression
+    )
+    layer.source = lambda: uri
+    return layer
+
+
+def test_the_cql2_date_is_found_before_the_clauses_the_plugin_ands_after_it():
+    # Tracked layers got a canary after it, in its old and current forms, and a split mixed
+    # collection a geometry family too.
+    clause = asof.cql2_filter(date(2026, 9, 22))
+    canary = tracks.canary_filter(TRACK)
+    old_canary = expressions.equals("track_id", TRACK.track_id)
+    family = expressions.equals("geom_family", "Polygon")
+    for after in ((canary,), (old_canary,), (canary, family), (family,)):
+        layer = _filtered(expressions.all_of(clause, *after))
+        assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
+
+
+def test_a_filter_the_analyst_added_conditions_to_still_asks_for_the_retired_date():
+    # Layer > Filter... edits the same `filter` and opens on the plugin's clause, so adding a
+    # condition there is the usual edit. The layer still hides labels valid after the date,
+    # and adding its collection again must not be skipped.
+    clause = asof.cql2_filter(date(2026, 1, 1))
+    canary = tracks.canary_filter(TRACK)
+    for expression in (
+        f"{clause} AND \"class_id\" = 'alpha'",
+        f"\"class_id\" = 'alpha' AND ({clause})",
+        f"({clause}) AND (\"names\" LIKE '%depot%')",
+        f"{expressions.all_of(clause, canary)} and \"class_id\" = 'alpha'",
+        f"(({clause})) AND (\"class_id\" = 'alpha' AND \"names\" <> '')",
+        # An OR or a bracket inside a string or a quoted name is text, not structure.
+        f"({clause}) AND (\"names\" LIKE '% or (%')",
+        f"({clause}) AND (\"or (\" = 'x')",
+    ):
+        assert layer_tools.saved_valid_time_of(_filtered(expression)).startswith("2026-01-01")
+
+
+def test_a_date_clause_under_an_or_or_a_not_is_the_analysts_own_filter():
+    # There the clause no longer holds the layer to that date.
+    clause = asof.cql2_filter(date(2026, 1, 1))
+    lower, upper = clause.split(" AND ", 1)
+    later_upper = asof.cql2_filter(date(2026, 2, 1)).split(" AND ", 1)[1]
+    for expression in (
+        f'({clause}) OR ("valid_to" IS NULL)',
+        f"\"class_id\" = 'alpha' OR {clause}",
+        f"NOT ({clause})",
+        f"({clause} OR \"class_id\" = 'alpha') AND \"names\" <> ''",
+        f"NOT {lower} AND {upper}",
+        # Half of the clause, or its halves at two different instants.
+        lower,
+        f"{lower} AND {later_upper}",
+    ):
+        assert layer_tools.saved_valid_time_of(_filtered(expression)) == ""
+
+
+def test_a_historical_layer_re_pointed_by_the_retired_date_is_found():
+    # The legacy apply re-pointed historical layers too, so their URL carries both instants.
+    for mechanism in ("datetime", "cql2"):
+        settings = _settings(as_of_enabled=True, as_of_date="2026-09-22", as_of_mechanism=mechanism)
+        uri = layer_tools.build_layer_uri(
+            settings, "label_asof", REGISTRY, TRACK, recorded_at=MOMENT
+        )
+        believed = _historical()
+        believed.source = lambda uri=uri: uri
+        assert layer_tools.saved_valid_time_of(believed).startswith("2026-09-22")
+
+
+def test_current_layers_dated_views_and_undated_historical_layers_are_not_reported():
+    # Settings share one store, as in QGIS, so each URI is built with its date stated.
+    dated = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=True, as_of_date="2026-09-22"), "label", REGISTRY, TRACK
+    )
+    present = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=False, as_of_date=""), "label", REGISTRY, TRACK
+    )
+    pinned = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=False, as_of_date=""),
+        "label_asof",
+        REGISTRY,
+        TRACK,
+        recorded_at=MOMENT,
+    )
+    current = _FakeLayer("current", LABEL_FIELDS)
+    current.source = lambda: present
+    ground = _FakeLayer("ground date", LABEL_FIELDS)
+    ground.properties[layer_tools.DATE_VIEW_PROPERTY] = True
+    ground.source = lambda: dated
+    believed = _historical()
+    believed.source = lambda: pinned
+    for layer in (current, ground, believed):
+        assert layer_tools.saved_valid_time_of(layer) == ""
+
+
+def test_a_stale_layer_is_marked_once_and_a_re_point_clears_the_mark(monkeypatch):
+    # Re-adding the collection puts a fresh layer beside it under the same name; the mark
+    # tells them apart. A re-point builds the source without the date, so the mark goes.
+    dated = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=True, as_of_date="2026-09-22"), "label", REGISTRY, TRACK
+    )
+    layer = _FakeLayer("CVI Points", LABEL_FIELDS)
+    layer.properties = {layer_tools.COLLECTION_PROPERTY: "label"}
+    layer.source = lambda: dated
+    moment = layer_tools.saved_valid_time_of(layer)
+    layer_tools.mark_past_date(layer, moment)
+    layer_tools.mark_past_date(layer, moment)
+    assert layer.name() == "[Past date 2026-09-22] CVI Points"
+    assert layer_tools.without_past_date_mark(layer.name()) == "CVI Points"
+
+    # Still asking for the date: the mark stays.
+    layer_tools.unmark_past_date(layer)
+    assert layer.name() == "[Past date 2026-09-22] CVI Points"
+
+    def repoint(target, uri):
+        target.source = lambda: uri
+
+    monkeypatch.setattr(layer_tools, "repoint_layer", repoint)
+    layer_tools.repoint_for(layer, _settings(as_of_enabled=False, as_of_date=""), REGISTRY, TRACK)
+    assert layer_tools.saved_valid_time_of(layer) == ""
+    assert layer.name() == "CVI Points"
+
+
+def test_only_a_mark_at_the_start_of_a_name_counts_or_is_removed():
+    # The warning says the old layers' names start with the mark. The same text inside a
+    # name the analyst chose is theirs: no proof of a mark, and not to be stripped.
+    chosen = "Survey [Past date check] Points"
+    dated = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=True, as_of_date="2026-09-22"), "label", REGISTRY, TRACK
+    )
+    present = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=False, as_of_date=""), "label", REGISTRY, TRACK
+    )
+    stale = _FakeLayer(chosen, LABEL_FIELDS)
+    stale.source = lambda: dated
+    layer_tools.mark_past_date(stale, layer_tools.saved_valid_time_of(stale))
+    assert stale.name() == f"[Past date 2026-09-22] {chosen}"
+    assert layer_tools.without_past_date_mark(stale.name()) == chosen
+    assert layer_tools.without_past_date_mark(chosen) == chosen
+
+    current = _FakeLayer(chosen, LABEL_FIELDS)
+    current.source = lambda: present
+    layer_tools.unmark_past_date(current)
+    assert current.name() == chosen
 
 
 def test_the_instant_rides_on_the_landing_url_because_headers_do_not_arrive():

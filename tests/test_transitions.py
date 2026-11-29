@@ -68,8 +68,9 @@ class Layer:
         self.style = document.saved_style
         return True, ""
 
-    def setDataSource(self, uri, *_args):  # noqa: N802
+    def setDataSource(self, uri, name, *_args):  # noqa: N802
         self.uri = uri
+        self.title = name
         self.style = "provider default"
         self.read_only = False
         self.restores.append(uri)
@@ -148,6 +149,26 @@ def test_restore_failure_disables_uncertain_layer_and_restores_others(setup, mon
     assert "Remove and reload" in targets[1].description
     assert targets[2].uri == "old-three"
     assert settings.track == "old"
+
+
+def test_a_rolled_back_re_point_keeps_the_past_date_mark(setup, monkeypatch):
+    # repoint_for drops the mark once the new source has no date. The restored source asks
+    # for that date again, so the old layer must still be told apart from a fresh copy.
+    settings, targets = setup
+    targets[0].title = "[Past date 2026-09-22] one"
+
+    def repoint(layer, *_args):
+        layer.uri = "new-" + layer.name()
+        layer.title = layers.without_past_date_mark(layer.title)
+        if layer is targets[1]:
+            raise BackendError("the pin did not arrive")
+
+    monkeypatch.setattr(layers, "repoint_for", repoint)
+    with pytest.raises(TransitionError, match="previous view was retained"):
+        transition(targets, settings, {"track": "new"}, None, Track("new"))
+    assert targets[0].uri == "old-one"
+    assert targets[0].name() == "[Past date 2026-09-22] one"
+    assert targets[1].name() == "two"
 
 
 def test_dirty_layer_refused_before_provider_validation(setup, monkeypatch):

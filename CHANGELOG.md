@@ -8,6 +8,28 @@ most recent entries into `metadata.txt` at release time.
 
 ### Fixed
 
+- **Add read only layers** and **Add editable layers** show current labels again for
+  anyone who once set a date in an earlier version's global date filter. That version's
+  control is gone, but the saved date was still sent with every new layer. The panel could
+  not show it or turn it off, so labels valid only after that date were missing. The
+  date was also shown in the "Labels valid on the ground" picker.
+  - The saved date is now turned off when QGIS starts, and the message bar says which
+    date was removed. The message stays until it is closed.
+  - Layers that still ask for a past date are named in a warning, with their date, so
+    they can be added again and the old ones removed. This covers both ways the old
+    filter could be sent (the standard date parameter and the CQL2 filter), historical
+    layers it was applied to, and layers that arrive in a project later, such as pasted
+    layers or layer definition files. It also covers an old filter with conditions added
+    by hand in Layer > Filter..., which still hides those labels. A filter that puts the
+    old date under an OR or a NOT is left alone. Opening a project gives one warning for
+    all of its layers. The old layers' names now start with "[Past date ...]", so they
+    can be told apart from the new copies. The mark is removed, and the warning is closed
+    or shown again naming only the layers that still ask for a past date, once a layer
+    stops asking for it: re-pointed, such as by switching Environment, or with the date
+    taken off by hand in Layer > Filter... or Change Data Source. A mark saved on a layer
+    that no longer asks for a past date is removed when the project opens. A re-point
+    that fails and is undone keeps the mark. Adding such a collection again is no longer
+    skipped because the old layer is still in the project.
 - **Publish local layers** can save a point layer's style again. Reading a point symbol
   asked it for a fill brush, which QGIS's point markers do not have, so every point
   layer's style showed as "Unavailable". Polygon and line styles were not affected. A

@@ -148,6 +148,22 @@ def test_another_connection_or_track_does_not_block_loading_current_mode(loading
 
 
 @pytest.mark.parametrize("read_only", [False, True])
+def test_a_layer_still_asking_for_the_retired_date_does_not_block_adding_it_again(
+    loading, read_only
+):
+    # The stale-date warning says to add such a layer again; that must not be a no-op.
+    plugin, project_layers = loading
+    stale = Layer("Alpha", readonly=read_only)
+    stale.source = lambda: (
+        stale.backend + "/class-layers?track=dev&datetime=2026-09-22T00%3A00%3A00Z"
+    )
+    project_layers.append(stale)
+    plugin.load_collections(["cl_alpha__polygon"], read_only=read_only)
+    assert len(project_layers) == 2
+    assert stale.edit_buffer == ["an existing local edit"]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
 def test_unavailable_saved_environment_refuses_import_until_explicitly_selected(
     loading, monkeypatch, read_only
 ):

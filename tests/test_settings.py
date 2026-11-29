@@ -137,6 +137,33 @@ def test_a_corrupt_as_of_date_is_treated_as_off():
     assert settings.as_of is None
 
 
+def test_a_date_saved_by_the_retired_global_filter_is_cleared_and_returned():
+    # The panel has no control left to show or clear it, yet every live layer sent it.
+    settings = PluginSettings()
+    settings.set_as_of(date(2026, 9, 22))
+    assert settings.clear_saved_as_of() == date(2026, 9, 22)
+    assert settings.as_of is None
+    assert not settings.get("as_of_enabled")
+    assert settings.get("as_of_date") == ""
+    assert settings.clear_saved_as_of() is None
+
+
+def test_clearing_reports_nothing_when_no_date_was_saved():
+    settings = PluginSettings()
+    settings.set("as_of_date", "2026-09-22")  # Kept by an old version, but switched off.
+    assert settings.clear_saved_as_of() is None
+    assert settings.get("as_of_date") == ""
+
+
+def test_a_corrupt_saved_date_is_cleared_with_nothing_to_report():
+    settings = PluginSettings()
+    settings.set("as_of_enabled", True)
+    settings.set("as_of_date", "not-a-date")
+    assert settings.clear_saved_as_of() is None
+    assert not settings.get("as_of_enabled")
+    assert settings.get("as_of_date") == ""
+
+
 def test_mechanism_defaults_to_the_ogc_standard():
     assert PluginSettings().as_of_mechanism is AsOfMechanism.DATETIME
 
