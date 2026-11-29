@@ -113,6 +113,7 @@ _ALLOWED_METHODS: dict[str, frozenset[str]] = {
             "customDashPatternUnit",
         }
     ),
+    # No brushStyle: QgsSimpleMarkerSymbolLayer has none (checked against QGIS 3.44).
     "SimpleMarker": frozenset(
         {
             "fillColor",
@@ -120,7 +121,6 @@ _ALLOWED_METHODS: dict[str, frozenset[str]] = {
             "strokeWidth",
             "strokeWidthUnit",
             "strokeStyle",
-            "brushStyle",
             "size",
             "sizeUnit",
             "shape",
@@ -402,6 +402,24 @@ def test_a_marker_with_an_integer_diameter_halves_cleanly_into_a_radius():
     assert result.style["radius"] == 3
     rerendered = styling.marker_symbol_properties(result.style)
     assert float(rerendered["size"]) == 6.0
+
+
+def test_a_simple_marker_is_captured_without_asking_for_a_brush_style():
+    # QGIS's default point style: a filled circle with an outline, sized in millimetres.
+    # Asking the marker for a brush style raised, so the publish dialog showed every point
+    # layer's style as "Unavailable".
+    layer = FakeSymbolLayer(
+        "SimpleMarker",
+        fillColor=FakeQColor(243, 166, 178, 255),
+        strokeColor=FakeQColor(35, 35, 35, 255),
+        size=2.0,
+        sizeUnit="MM",
+    )
+    result = layer_tools.capture_layer_style(_layer_with(layer))
+    assert result.captured
+    assert result.style["fill"] == "#f3a6b2"
+    assert result.style["stroke"] == "#232323"
+    assert result.style["radius"] == pytest.approx(3.78, abs=0.01)
 
 
 def test_a_marker_with_an_odd_diameter_halves_to_a_half_pixel_radius():

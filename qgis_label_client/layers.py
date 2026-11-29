@@ -1246,7 +1246,10 @@ def _describe_symbol_layer(layer) -> stylecapture.SymbolLayerDescription:
         size_unit = _unit_name(layer.sizeUnit())
         marker_shape = _marker_shape_name(layer.shape())
 
-    brush_style = "solid" if is_line else _brush_style_name(layer.brushStyle())
+    # Only a fill has a brush. QgsSimpleMarkerSymbolLayer has no brushStyle() (its fill is
+    # fillColor alone, transparent by alpha), and asking it for one raised, which left every
+    # point layer's style uncapturable. A line has no fill at all.
+    brush_style = _brush_style_name(layer.brushStyle()) if type_name == "SimpleFill" else "solid"
 
     dash_pattern: tuple[float, ...] = ()
     dash_pattern_unit: stylecapture.Unit | str = stylecapture.Unit.MILLIMETRES

@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Fixed
+
+- **Publish local layers** can save a point layer's style again. Reading a point symbol
+  asked it for a fill brush, which QGIS's point markers do not have, so every point
+  layer's style showed as "Unavailable". Polygon and line styles were not affected.
+
 ## [0.3.16] - 2026-11-24
 
 ### Added
