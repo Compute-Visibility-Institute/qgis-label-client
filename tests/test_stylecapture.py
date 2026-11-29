@@ -80,6 +80,7 @@ def _read_back(kind: str, properties: dict[str, str]) -> SymbolLayerDescription:
         stroke_color=properties["outline_color"],
         stroke_width=float(properties["outline_width"]),
         stroke_width_unit=properties["outline_width_unit"],
+        stroke_style=properties.get("outline_style", "solid"),
         size=float(properties["size"]),
         size_unit=properties["size_unit"],
         marker_shape=properties["name"],
@@ -139,6 +140,15 @@ ROUND_TRIP_BLOCKS = [
         "MultiPoint",
         {"fill": "#4f9dde66", "stroke": "#4f9dde", "stroke_width": 1, "radius": 4.5},
     ),
+    # No outline, which the admin class editor can set. QGIS draws a width of 0 as a
+    # hairline, so this is the case where the capture's hairline rule must not apply.
+    ("MultiPolygon", {"fill": "#4f9dde66", "stroke": "#4f9dde", "stroke_width": 0}),
+    (
+        "MultiPolygon",
+        {"fill": "#4f9dde66", "stroke": "#4f9dde", "stroke_width": 0, "dash": [6, 3]},
+    ),
+    ("LineString", {"stroke": "#e8c547", "stroke_width": 0}),
+    ("Point", {"fill": "#5ec8a0", "stroke": "#2f7f63", "stroke_width": 0, "radius": 3}),
 ]
 
 
@@ -202,6 +212,18 @@ def test_qgis_default_hairline_is_one_pixel_not_a_quarter_of_one():
     # pixel and the web viewer draws nothing at all.
     result = capture_style(_fill(stroke_width=0.26, stroke_width_unit="MM"))
     assert result.style["stroke_width"] == 0.98
+
+
+@pytest.mark.parametrize("unit", ["MM", "Pixel", "MapUnit"])
+def test_a_zero_stroke_width_is_a_one_pixel_hairline_in_any_unit(unit):
+    # QGIS draws a width of 0 as a one-pixel hairline whatever its unit, and its default
+    # point marker has one. Captured as 0, the viewer draws no outline at all. A unit with
+    # no pixel conversion is not refused here: 0 is the same hairline in every unit.
+    result = capture_style(
+        _marker(stroke_color="35,35,35,255", stroke_width=0.0, stroke_width_unit=unit)
+    )
+    assert result.captured
+    assert result.style["stroke_width"] == 1
 
 
 @pytest.mark.parametrize(
@@ -346,6 +368,22 @@ def test_an_explicit_no_outline_is_recorded_rather_than_left_to_a_default():
     # Omitting the key lets the forward path's default paint an outline nobody asked for.
     result = capture_style(_fill(fill_color="79,157,222,102", stroke_style="no"))
     assert result.style["stroke"] == "#00000000"
+
+
+def test_no_pen_with_a_width_of_0_is_a_class_with_no_outline_not_a_hairline():
+    # styling.py writes stroke_width 0 as no pen, so QGIS does not draw a hairline there.
+    # The colour is kept, and the width stays 0, so a re-import proposes nothing.
+    result = capture_style(
+        _fill(
+            fill_color="79,157,222,102",
+            stroke_color="79,157,222,255",
+            stroke_width=0.0,
+            stroke_width_unit="MM",
+            stroke_style="no",
+        )
+    )
+    assert result.style["stroke"] == "#4f9dde"
+    assert result.style["stroke_width"] == 0
 
 
 def test_a_colour_that_does_not_parse_is_refused_rather_than_captured_as_invisible():

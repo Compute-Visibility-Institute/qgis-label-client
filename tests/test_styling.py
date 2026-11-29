@@ -63,6 +63,21 @@ def test_widths_are_in_pixels_to_match_the_web_viewer():
     assert properties["outline_width_unit"] == "Pixel"
 
 
+@pytest.mark.parametrize(
+    "build,style_key",
+    [
+        (fill_symbol_properties, "outline_style"),
+        (line_symbol_properties, "line_style"),
+        (marker_symbol_properties, "outline_style"),
+    ],
+)
+def test_a_stroke_width_of_0_is_drawn_with_no_outline_not_a_hairline(build, style_key):
+    # QGIS draws a width of 0 as a one-pixel hairline. The web viewer draws no outline, and
+    # so must QGIS, or the two disagree and a capture reads the hairline back as 1 pixel.
+    assert build({"stroke": "#4f9dde", "stroke_width": 0, "dash": [6, 3]})[style_key] == "no"
+    assert build({"stroke": "#4f9dde", "stroke_width": 0.5}).get(style_key) != "no"
+
+
 def test_dash_arrays_become_custom_dashes():
     properties = fill_symbol_properties({"dash": [6, 3]})
     assert properties["outline_style"] == "dash"

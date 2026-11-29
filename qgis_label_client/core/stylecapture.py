@@ -79,6 +79,10 @@ REFERENCE_DPI = 96.0
 
 PIXELS_PER_MILLIMETRE = REFERENCE_DPI / 25.4
 
+#: What a QGIS stroke width of 0 is captured as. Qt draws a zero-width pen as a one-pixel
+#: line however it is scaled, and QGIS calls that a hairline.
+HAIRLINE_PIXELS = 1
+
 #: Pixels below a hundredth are not a thing a screen or a browser can draw, and unrounded
 #: millimetre conversions produce seventeen digits of them. It is not only ugly: a
 #: re-import is meant to propose nothing when nothing changed, and two captures of the
@@ -659,13 +663,28 @@ def _stroke_into(
 ) -> None:
     """The stroke colour and width, which every kind of symbol layer has."""
     if layer.stroke_style == "no":
+        if layer.stroke_width == 0:
+            # How styling.py writes a class whose stroke_width is 0: no pen, so QGIS does
+            # not draw its hairline. Read it back as exactly that, colour included, so a
+            # re-import of the unchanged symbol proposes nothing. Read as the hairline
+            # below, it would propose a 1-pixel outline the class does not have.
+            if layer.stroke_color is not None:
+                style["stroke"] = _colour(layer.stroke_color, opacity, "stroke colour")
+            style["stroke_width"] = 0
+            return
         # An explicit "no outline", not a missing one. Saying so beats omitting the key
         # and letting the forward path's default paint an outline nobody asked for.
         style["stroke"] = css_color("#00000000")
         return
     if layer.stroke_color is not None:
         style["stroke"] = _colour(layer.stroke_color, opacity, "stroke colour")
-    if layer.stroke_width is not None:
+    if layer.stroke_width == 0:
+        # QGIS draws a width of 0, in any unit, as a hairline: one pixel on screen. It is
+        # the default outline of QGIS's own point marker. Captured as 0, the viewer draws
+        # no outline at all, and a marker with no fill, such as a cross, draws nothing.
+        # A class that really has no outline is written with no pen instead; see above.
+        style["stroke_width"] = HAIRLINE_PIXELS
+    elif layer.stroke_width is not None:
         style["stroke_width"] = _pixels(
             layer.stroke_width, layer.stroke_width_unit, "stroke width", converted
         )
