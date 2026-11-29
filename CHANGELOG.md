@@ -13,6 +13,9 @@ most recent entries into `metadata.txt` at release time.
   layer's style showed as "Unavailable". Polygon and line styles were not affected. A
   point drawn as a cross, a line or an arc, which QGIS draws without a fill, is saved
   without one.
+- **Publish local layers** saves an outline QGIS draws as a hairline (width 0, the default
+  for points) as 1 pixel wide. It was saved as 0, so the web map drew no outline, and a
+  point drawn as a cross would not have shown at all.
 
 ## [0.3.16] - 2026-11-24
 

@@ -204,6 +204,18 @@ def test_qgis_default_hairline_is_one_pixel_not_a_quarter_of_one():
     assert result.style["stroke_width"] == 0.98
 
 
+@pytest.mark.parametrize("unit", ["MM", "Pixel", "MapUnit"])
+def test_a_zero_stroke_width_is_a_one_pixel_hairline_in_any_unit(unit):
+    # QGIS draws a width of 0 as a one-pixel hairline whatever its unit, and its default
+    # point marker has one. Captured as 0, the viewer draws no outline at all. A unit with
+    # no pixel conversion is not refused here: 0 is the same hairline in every unit.
+    result = capture_style(
+        _marker(stroke_color="35,35,35,255", stroke_width=0.0, stroke_width_unit=unit)
+    )
+    assert result.captured
+    assert result.style["stroke_width"] == 1
+
+
 @pytest.mark.parametrize(
     "value,unit,expected",
     [

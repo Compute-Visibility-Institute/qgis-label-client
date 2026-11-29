@@ -414,13 +414,15 @@ def test_a_marker_with_an_integer_diameter_halves_cleanly_into_a_radius():
 
 
 def test_a_simple_marker_is_captured_without_asking_for_a_brush_style():
-    # QGIS's default point style: a filled circle with an outline, sized in millimetres.
-    # Asking the marker for a brush style raised, so the publish dialog showed every point
-    # layer's style as "Unavailable".
+    # QGIS's default point style: a filled circle with a hairline (width 0) outline, sized
+    # in millimetres. Asking the marker for a brush style raised, so the publish dialog
+    # showed every point layer's style as "Unavailable".
     layer = FakeSymbolLayer(
         "SimpleMarker",
         fillColor=FakeQColor(243, 166, 178, 255),
         strokeColor=FakeQColor(35, 35, 35, 255),
+        strokeWidth=0.0,
+        strokeWidthUnit="MM",
         size=2.0,
         sizeUnit="MM",
     )
@@ -428,6 +430,7 @@ def test_a_simple_marker_is_captured_without_asking_for_a_brush_style():
     assert result.captured
     assert result.style["fill"] == "#f3a6b2"
     assert result.style["stroke"] == "#232323"
+    assert result.style["stroke_width"] == 1
     assert result.style["radius"] == pytest.approx(3.78, abs=0.01)
 
 
@@ -439,12 +442,34 @@ def test_a_marker_shape_qgis_draws_unfilled_is_captured_as_outline_only():
         "SimpleMarker",
         fillColor=FakeQColor(243, 166, 178, 255),
         strokeColor=FakeQColor(35, 35, 35, 255),
+        strokeWidth=0.0,
+        strokeWidthUnit="MM",
         shape="cross",
     )
     result = layer_tools.capture_layer_style(_layer_with(layer))
     assert result.captured
-    assert result.style["fill"] == "#f3a6b200"
+    assert result.style["fill"] == "#00000000"
     assert result.style["stroke"] == "#232323"
+    # A hairline, not 0: with no fill, a zero-width outline would draw nothing in the viewer.
+    assert result.style["stroke_width"] == 1
+
+
+def test_two_crosses_that_look_the_same_capture_the_same_style():
+    # QGIS gives each new layer a random fill colour and keeps it, greyed out, when the
+    # shape is a cross. Capturing it would make these two differ, and publish would block
+    # on a conflict between two layers that draw the same dark cross.
+    pink, blue = (
+        FakeSymbolLayer(
+            "SimpleMarker",
+            fillColor=fill,
+            strokeColor=FakeQColor(35, 35, 35, 255),
+            shape="cross",
+        )
+        for fill in (FakeQColor(243, 166, 178, 255), FakeQColor(31, 120, 180, 255))
+    )
+    first = layer_tools.capture_layer_style(_layer_with(pink))
+    second = layer_tools.capture_layer_style(_layer_with(blue))
+    assert first.style == second.style
 
 
 def test_a_marker_with_an_odd_diameter_halves_to_a_half_pixel_radius():
