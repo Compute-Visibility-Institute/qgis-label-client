@@ -648,6 +648,8 @@ def repoint_for(
         repoint_layer(layer, uri)
     else:
         repoint_layer(layer, uri, provider=provider)
+    # The new source is built without the retired date, so a mark naming it would now lie.
+    unmark_past_date(layer)
     layer.setCustomProperty(TRACK_PROPERTY, track.name if track is not None else "")
     if recorded_at:
         # setDataSource rebuilt the provider, and QGIS recomputes a layer's read-only state
@@ -713,20 +715,56 @@ def settings_for_date_view(layer: QgsMapLayer, settings: PluginSettings) -> Plug
 
 
 _DATETIME_QUERY = re.compile(r"[?&]datetime=([^&'\s]+)")
+# The clause :func:`.core.asof.cql2_filter` writes, as it reads inside a saved source:
+# QgsDataSourceUri may have escaped its single quotes with a backslash on the way.
+_CQL2_AS_OF = re.compile(
+    r"<=\s*\\?'(\d{4}-\d{2}-\d{2}T[^'\\]*)\\?'\s+AND\s+"
+    r"\(\"[^\"]*\"\s+IS\s+NULL\s+OR\s+\"[^\"]*\"\s*>\s*\\?'\1\\?'\)"
+)
 
 
 def saved_valid_time_of(layer: QgsMapLayer) -> str:
-    """The ground date a live layer still requests, or ``""`` when it shows the present.
+    """The ground date a layer still requests from the retired global filter, or ``""``.
 
-    Only the retired global valid-time filter put ``datetime`` on a live layer's landing
-    URL; dated views carry it by design and historical layers pin recorded time instead,
-    so both are excluded. Such a layer keeps the date in its saved source after the
-    setting is cleared, which is why it has to be found and named.
+    That filter reached a layer one of two ways, chosen by the mechanism setting: as
+    ``datetime`` on the landing URL, or as the :func:`.core.asof.cql2_filter` clause in the
+    source's ``filter``. Historical layers got it as well -- the legacy apply re-pointed
+    them on purpose, so their URL carries ``datetime`` next to ``recorded_at`` -- and only
+    dated views, which carry a date by design, are excluded. Such a layer keeps the date in
+    its saved source after the setting is cleared, which is why it has to be found and
+    named.
     """
-    if is_date_view(layer) or is_historical(layer):
+    if is_date_view(layer):
         return ""
-    match = _DATETIME_QUERY.search(layer.source())
+    source = layer.source()
+    match = _DATETIME_QUERY.search(source) or _CQL2_AS_OF.search(source)
     return unquote(match.group(1)) if match else ""
+
+
+_PAST_DATE_MARK = re.compile(r"\[Past date [^\]]*\] ")
+
+
+def without_past_date_mark(name: str) -> str:
+    return _PAST_DATE_MARK.sub("", name, count=1)
+
+
+def mark_past_date(layer: QgsMapLayer, moment: str) -> None:
+    """Start the name of a layer still filtered by the retired date with that date. Once.
+
+    The warning tells the analyst to add such a layer's collection again and then remove the
+    old layer, and until they do, both sit in the Layers panel under one name. The mark is
+    what tells the old one apart, after the warning is closed and in a saved project too.
+    """
+    name = layer.name()
+    if not _PAST_DATE_MARK.search(name):
+        layer.setName(f"[Past date {moment[:10]}] {name}")
+
+
+def unmark_past_date(layer: QgsMapLayer) -> None:
+    """Drop the mark from a layer that no longer asks for a past date, e.g. once re-pointed."""
+    name = layer.name()
+    if _PAST_DATE_MARK.search(name) and not saved_valid_time_of(layer):
+        layer.setName(without_past_date_mark(name))
 
 
 def historical_layers(project: QgsProject | None = None) -> list[QgsVectorLayer]:

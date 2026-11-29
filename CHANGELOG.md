@@ -14,9 +14,16 @@ most recent entries into `metadata.txt` at release time.
   not show it or turn it off, so labels valid only after that date were missing. The
   date was also shown in the "Labels valid on the ground" picker.
   - The saved date is now turned off when QGIS starts, and the message bar says which
-    date was removed.
-  - Layers already in a project that still ask for a past date are named in a warning
-    when the project opens, so they can be removed and added again.
+    date was removed. The message stays until it is closed.
+  - Layers that still ask for a past date are named in a warning, with their date, so
+    they can be added again and the old ones removed. This covers both ways the old
+    filter could be sent (the standard date parameter and the CQL2 filter), historical
+    layers it was applied to, and layers that arrive in a project later, such as pasted
+    layers or layer definition files. Opening a project gives one warning for all of its
+    layers. The old layers' names now start with "[Past date ...]", so they can be told
+    apart from the new copies; re-pointing a layer, such as by switching Environment,
+    removes the mark. Adding such a collection again is no longer skipped because the old
+    layer is still in the project.
 
 ## [0.3.16] - 2026-11-24
 

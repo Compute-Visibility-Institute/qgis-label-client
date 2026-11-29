@@ -21,6 +21,7 @@ allowed to appear.
 
 from __future__ import annotations
 
+import html
 import os
 import time
 from collections.abc import Callable, Sequence
@@ -155,6 +156,14 @@ class LabelClientPlugin:
         self._access_context = None
         self._layer_access = LayerAccess()
         self._access_edit_watches = set()
+        # Layers already named as still filtered by the retired global date, since the
+        # project was last cleared, and plugin layers added since the last check.
+        self._stale_named: set[str] = set()
+        self._added_layer_ids: set[str] = set()
+        self._added_check_armed = False
+        # Between a project read's first layerLoaded and its readProject. That read's own
+        # scan names its layers, so the added-layer check stays out of the way meanwhile.
+        self._project_reading = False
 
         # --- sign-in state ---------------------------------------------------
         #
@@ -221,6 +230,20 @@ class LabelClientPlugin:
         )
         self.teardown.add(
             "project access state", lambda: project.readProject.disconnect(self._on_project_read)
+        )
+        project.layersAdded.connect(self._on_layers_added)
+        self.teardown.add(
+            "stale date check on added layers",
+            lambda: project.layersAdded.disconnect(self._on_layers_added),
+        )
+        project.cleared.connect(self._on_project_cleared)
+        self.teardown.add(
+            "stale date check reset", lambda: project.cleared.disconnect(self._on_project_cleared)
+        )
+        project.layerLoaded.connect(self._on_project_layer_loaded)
+        self.teardown.add(
+            "stale date check during project read",
+            lambda: project.layerLoaded.disconnect(self._on_project_layer_loaded),
         )
         # Last, because it reads the settings this just restored. A profile whose token
         # expired while QGIS was closed arms a zero-delay timer and renews itself before
@@ -353,13 +376,17 @@ class LabelClientPlugin:
         self.dock.set_startup_prompt(self.settings.get("show_startup_connection"))
         cleared = self.settings.clear_saved_as_of()
         if cleared is not None:
+            # No angle brackets: the message bar renders HTML and would drop "<Date>".
             text = (
                 f"Turned off a date filter ({cleared.isoformat()}) saved by an earlier version"
                 " of this plugin. Label layers you add now show current labels. To see labels"
-                " valid on a past date, use Labels valid on the ground on <Date>."
+                " valid on a past date, choose it under 'Labels valid on the ground on' in"
+                " the panel."
             )
             log(text)
-            self._message(text)
+            # Kept until dismissed: it appears while QGIS is still starting, and the setting
+            # it describes is already gone, so it is never shown again.
+            self._message(text, duration=0)
         self._warn_saved_valid_time()
         self.dock.set_as_of(self.settings.as_of)
         self.dock.set_as_of_mechanism(self.settings.as_of_mechanism.value)
@@ -383,16 +410,25 @@ class LabelClientPlugin:
     # ------------------------------------------------------------------- helpers
 
     def _message(
-        self, text: str, level: Qgis.MessageLevel = Qgis.MessageLevel.Info, details: str = ""
+        self,
+        text: str,
+        level: Qgis.MessageLevel = Qgis.MessageLevel.Info,
+        details: str = "",
+        duration: int | None = None,
     ) -> None:
+        """Push `text` to the message bar; a `duration` of 0 keeps it until dismissed.
+
+        Without `duration`, Critical messages stay and the rest use the level's timeout.
+        """
         bar = self.iface.messageBar()
         if level not in (Qgis.MessageLevel.Warning, Qgis.MessageLevel.Critical):
+            timeout = -1 if duration is None else duration
             if details:
                 bar.pushMessage(
-                    "CVI Label Client", text, showMore=details, level=level, duration=-1
+                    "CVI Label Client", text, showMore=details, level=level, duration=timeout
                 )
             else:
-                bar.pushMessage("CVI Label Client", text, level, -1)
+                bar.pushMessage("CVI Label Client", text, level, timeout)
             return
         # Every problem carries its trace, built now while an exception being handled by
         # the caller is still in scope.
@@ -403,9 +439,12 @@ class LabelClientPlugin:
                 diagnostics.details_button("CVI Label Client", text, details, item)
             )
         item.layout().addWidget(diagnostics.copy_button(trace, item))
-        duration = (
-            0 if level == Qgis.MessageLevel.Critical else QgsMessageBar.defaultMessageTimeout(level)
-        )
+        if duration is None:
+            duration = (
+                0
+                if level == Qgis.MessageLevel.Critical
+                else QgsMessageBar.defaultMessageTimeout(level)
+            )
         bar.pushWidget(item, level, duration)
 
     def _trace_context(self) -> tuple:
@@ -531,31 +570,96 @@ class LabelClientPlugin:
         self._publish_backend_url = ""
 
     def _on_project_read(self, *_args):
+        self._project_reading = False
         for layer in layer_tools.plugin_layers():
             layer_tools.refresh_plugin_layer_title(layer)
         self._warn_saved_valid_time()
         self._refresh_access()
 
-    def _warn_saved_valid_time(self) -> None:
-        """Name live layers still filtered by the retired global date, so they can be re-added.
+    def _on_project_layer_loaded(self, *_args) -> None:
+        self._project_reading = True
+
+    def _on_layers_added(self, layers) -> None:
+        """Queue added plugin layers for the stale-date check: a .qlr, a paste, an embed.
+
+        Not during a project read: its readProject scan names every layer in one warning.
+        A deferred check would not wait for that, because a class layer's provider runs a
+        nested event loop while the read builds it, and that loop fires pending timers --
+        one warning per layer. Otherwise checked on the next turn of the event loop, so the
+        layers of one paste or one layer definition file share a warning.
+        """
+        if self._project_reading:
+            return
+        ids = {layer.id() for layer in layers if layer_tools.is_plugin_layer(layer)}
+        if not ids:
+            return
+        self._added_layer_ids |= ids
+        if not self._added_check_armed:
+            self._added_check_armed = True
+            QTimer.singleShot(0, self._check_added_layers)
+
+    def _check_added_layers(self) -> None:
+        self._added_check_armed = False
+        ids, self._added_layer_ids = self._added_layer_ids, set()
+        if self.dock is None or self._project_reading:
+            # Unloaded before the timer fired, or a project read started since it was armed
+            # and will name every layer itself.
+            return
+        present = QgsProject.instance().mapLayers()
+        self._warn_saved_valid_time([present[i] for i in sorted(ids) if i in present])
+
+    def _on_project_cleared(self) -> None:
+        """A new or re-opened project names its stale layers afresh.
+
+        Also ends a read that never reached readProject: a read clears the project before it
+        loads any layer, so this cannot interrupt one in progress.
+        """
+        self._stale_named.clear()
+        self._added_layer_ids.clear()
+        self._project_reading = False
+
+    def _warn_saved_valid_time(self, layers=None) -> None:
+        """Name layers still filtered by the retired global date, so they can be re-added.
 
         Clearing the setting cannot reach a layer's saved source, and such a layer looks
-        like any current layer while hiding every label valid only after that date.
+        like any other while hiding every label valid only after that date. Each layer is
+        named once per project: the check runs at startup, on project read and for added
+        layers, and a project read adds its layers too. Each is also marked by name, because
+        the advice puts a fresh copy beside it under the same name until it is removed.
         """
-        stale = {
-            layer.name(): layer_tools.saved_valid_time_of(layer)
-            for layer in layer_tools.plugin_layers()
-            if layer_tools.saved_valid_time_of(layer)
-        }
+        stale = []
+        for layer in layer_tools.plugin_layers() if layers is None else layers:
+            if layer.id() in self._stale_named:
+                continue
+            moment = layer_tools.saved_valid_time_of(layer)
+            if moment:
+                name = layer_tools.without_past_date_mark(layer.name())
+                stale.append((name, moment[:10], layer_tools.is_historical(layer)))
+                layer_tools.mark_past_date(layer, moment)
+                self._stale_named.add(layer.id())
         if not stale:
             return
-        named = ", ".join(f"{name} ({moment[:10]})" for name, moment in sorted(stale.items()))
+        # Escaped because the message bar renders HTML, and a layer name is free text.
+        named = ", ".join(f"{html.escape(name)} ({moment})" for name, moment, _ in sorted(stale))
+        how = {
+            False: "with Add read only layers or Add editable layers",
+            True: "with 'Labels as we have known on' in the panel",
+        }
+        kinds = {historical for *_, historical in stale}
+        if len(kinds) == 1:
+            advice = f"Add them again {how[kinds.pop()]}, then remove the marked ones."
+        else:
+            advice = (
+                f"Add them again, then remove the marked ones: current layers {how[False]},"
+                f" historical layers {how[True]}."
+            )
         self._message(
             "These layers show labels valid on a past date, not current labels: "
             + named
-            + ". Remove them and add them again with Add read only layers or Add editable"
-            " layers.",
+            + ". Their names in the Layers panel now start with [Past date]. "
+            + advice,
             Qgis.MessageLevel.Warning,
+            duration=0,
         )
 
     def _write_class_layer_source(self, layer, element, document):
@@ -1915,6 +2019,10 @@ class LabelClientPlugin:
             for layer in layer_tools.live_layers()
             if layer_tools.belongs_to_backend(layer, self.settings.api_base_url)
             and layer_tools.track_of(layer) == (track.name if track else "")
+            # A layer still filtered by the retired global date does not show this
+            # collection's current labels, so adding the collection again must not be a
+            # silent `continue` -- the stale-date warning tells the analyst to do exactly that.
+            and not layer_tools.saved_valid_time_of(layer)
         }
 
         added = 0
@@ -2076,7 +2184,8 @@ class LabelClientPlugin:
         moment = self.dock.recorded_at()
         if not moment:
             self._message(
-                "Choose a valid instant under 'Labels as we have known on <Date>', "
+                # No angle brackets: the message bar renders HTML and would drop "<Date>".
+                "Choose a valid instant under 'Labels as we have known on' in the panel, "
                 "then press Add read-only layers for this date.",
                 Qgis.MessageLevel.Info,
             )

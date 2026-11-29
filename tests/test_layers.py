@@ -9,13 +9,14 @@ collection carries the same ``label_id`` and ``class_id`` as the label collectio
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from qgis_label_client import layers as layer_tools
+from qgis_label_client.core import asof
 from qgis_label_client.core.errors import BackendError, MixedGeometryError
 from qgis_label_client.core.registry import parse_registry
 
@@ -431,7 +432,32 @@ def test_a_live_layer_built_with_a_saved_date_is_found_by_its_source():
     assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
 
 
-def test_current_layers_dated_views_and_historical_layers_are_not_reported():
+def test_a_live_layer_built_with_the_cql2_date_mechanism_is_found_by_its_filter():
+    # That mechanism put the date in the source's filter, and left the URL without one.
+    saved = _settings(as_of_enabled=True, as_of_date="2026-09-22", as_of_mechanism="cql2")
+    uri = layer_tools.build_layer_uri(saved, "label", REGISTRY, TRACK)
+    assert "datetime=" not in uri
+    escaped = _FakeLayer("Saved layer", LABEL_FIELDS)
+    escaped.source = lambda: uri
+    bare = _FakeLayer("Saved layer", LABEL_FIELDS)
+    bare.source = lambda: "filter='" + asof.cql2_filter(date(2026, 9, 22)) + "'"
+    for layer in (escaped, bare):
+        assert layer_tools.saved_valid_time_of(layer).startswith("2026-09-22")
+
+
+def test_a_historical_layer_re_pointed_by_the_retired_date_is_found():
+    # The legacy apply re-pointed historical layers too, so their URL carries both instants.
+    for mechanism in ("datetime", "cql2"):
+        settings = _settings(as_of_enabled=True, as_of_date="2026-09-22", as_of_mechanism=mechanism)
+        uri = layer_tools.build_layer_uri(
+            settings, "label_asof", REGISTRY, TRACK, recorded_at=MOMENT
+        )
+        believed = _historical()
+        believed.source = lambda uri=uri: uri
+        assert layer_tools.saved_valid_time_of(believed).startswith("2026-09-22")
+
+
+def test_current_layers_dated_views_and_undated_historical_layers_are_not_reported():
     # Settings share one store, as in QGIS, so each URI is built with its date stated.
     dated = layer_tools.build_layer_uri(
         _settings(as_of_enabled=True, as_of_date="2026-09-22"), "label", REGISTRY, TRACK
@@ -439,15 +465,50 @@ def test_current_layers_dated_views_and_historical_layers_are_not_reported():
     present = layer_tools.build_layer_uri(
         _settings(as_of_enabled=False, as_of_date=""), "label", REGISTRY, TRACK
     )
+    pinned = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=False, as_of_date=""),
+        "label_asof",
+        REGISTRY,
+        TRACK,
+        recorded_at=MOMENT,
+    )
     current = _FakeLayer("current", LABEL_FIELDS)
     current.source = lambda: present
     ground = _FakeLayer("ground date", LABEL_FIELDS)
     ground.properties[layer_tools.DATE_VIEW_PROPERTY] = True
     ground.source = lambda: dated
     believed = _historical()
-    believed.source = lambda: dated
+    believed.source = lambda: pinned
     for layer in (current, ground, believed):
         assert layer_tools.saved_valid_time_of(layer) == ""
+
+
+def test_a_stale_layer_is_marked_once_and_a_re_point_clears_the_mark(monkeypatch):
+    # Re-adding the collection puts a fresh layer beside it under the same name; the mark
+    # tells them apart. A re-point builds the source without the date, so the mark goes.
+    dated = layer_tools.build_layer_uri(
+        _settings(as_of_enabled=True, as_of_date="2026-09-22"), "label", REGISTRY, TRACK
+    )
+    layer = _FakeLayer("CVI Points", LABEL_FIELDS)
+    layer.properties = {layer_tools.COLLECTION_PROPERTY: "label"}
+    layer.source = lambda: dated
+    moment = layer_tools.saved_valid_time_of(layer)
+    layer_tools.mark_past_date(layer, moment)
+    layer_tools.mark_past_date(layer, moment)
+    assert layer.name() == "[Past date 2026-09-22] CVI Points"
+    assert layer_tools.without_past_date_mark(layer.name()) == "CVI Points"
+
+    # Still asking for the date: the mark stays.
+    layer_tools.unmark_past_date(layer)
+    assert layer.name() == "[Past date 2026-09-22] CVI Points"
+
+    def repoint(target, uri):
+        target.source = lambda: uri
+
+    monkeypatch.setattr(layer_tools, "repoint_layer", repoint)
+    layer_tools.repoint_for(layer, _settings(as_of_enabled=False, as_of_date=""), REGISTRY, TRACK)
+    assert layer_tools.saved_valid_time_of(layer) == ""
+    assert layer.name() == "CVI Points"
 
 
 def test_the_instant_rides_on_the_landing_url_because_headers_do_not_arrive():

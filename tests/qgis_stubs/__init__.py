@@ -440,6 +440,8 @@ class QgsProject(Stub):
         self.layersAdded = Signal("layersAdded")
         self.layersWillBeRemoved = Signal("layersWillBeRemoved")
         self.readProject = Signal("readProject")
+        self.cleared = Signal("cleared")
+        self.layerLoaded = Signal("layerLoaded")
         self.writeMapLayer = Signal("writeMapLayer")
         self._layers = {}
         self._filename = ""
