@@ -30,6 +30,17 @@ most recent entries into `metadata.txt` at release time.
     that no longer asks for a past date is removed when the project opens. A re-point
     that fails and is undone keeps the mark. Adding such a collection again is no longer
     skipped because the old layer is still in the project.
+- **Publish local layers** can save a point layer's style again. Reading a point symbol
+  asked it for a fill brush, which QGIS's point markers do not have, so every point
+  layer's style showed as "Unavailable". Polygon and line styles were not affected. A
+  point drawn as a cross, a line or an arc, which QGIS draws without a fill, is saved
+  without one.
+- **Publish local layers** saves an outline QGIS draws as a hairline (width 0, the default
+  for points) as 1 pixel wide. It was saved as 0, so the web map drew no outline, and a
+  point drawn as a cross would not have shown at all.
+- A class whose outline width is 0 is drawn in QGIS with no outline, as on the web map.
+  QGIS drew it as a hairline, and publishing such a layer would have given the class a
+  1-pixel outline it did not have.
 
 ## [0.3.16] - 2026-11-24
 

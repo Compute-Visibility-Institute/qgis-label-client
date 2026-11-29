@@ -37,6 +37,12 @@ _DEFAULT_FILL = "#00000000"
 _DEFAULT_WIDTH = 1.0
 _DEFAULT_RADIUS = 3.0
 
+#: Qt's pen style for "no outline". A ``stroke_width`` of 0 is written with it, because QGIS
+#: draws a width of 0 as a one-pixel hairline, not as nothing: the class would have an
+#: outline in QGIS that it does not have in the web viewer, and capturing that symbol back
+#: (stylecapture.py) would read the hairline as 1 pixel and propose a change that is not one.
+_NO_PEN = "no"
+
 #: Stroke colour for a belief that has since ended -- deleted, or corrected into something
 #: else. An alert colour rather than a class colour, because "we no longer think this" is
 #: not a property of the class and reading it as one would be the whole point missed.
@@ -127,6 +133,7 @@ def fill_symbol_properties(style: Mapping[str, Any], historical: bool = False) -
     """Simple-fill properties for a polygon class."""
     fill = qgis_color(style.get("fill"), _DEFAULT_FILL)
     stroke = qgis_color(style.get("stroke"), _DEFAULT_STROKE)
+    width = _number(style, "stroke_width", _DEFAULT_WIDTH)
     properties: dict[str, str] = {
         "color": fill,
         # A fully transparent fill is how the seed says "outline only" for the compound
@@ -135,7 +142,7 @@ def fill_symbol_properties(style: Mapping[str, Any], historical: bool = False) -
         # national layer means every click selects a compound.
         "style": "solid" if _is_opaque_enough_to_draw(fill) else "no",
         "outline_color": stroke,
-        "outline_width": f"{_number(style, 'stroke_width', _DEFAULT_WIDTH):g}",
+        "outline_width": f"{width:g}",
         "outline_width_unit": "Pixel",
         "outline_style": "solid",
         "joinstyle": "miter",
@@ -146,6 +153,8 @@ def fill_symbol_properties(style: Mapping[str, Any], historical: bool = False) -
         properties["use_custom_dash"] = "1"
         properties["customdash"] = dash
         properties["customdash_unit"] = "Pixel"
+    if width == 0:
+        properties["outline_style"] = _NO_PEN
     if historical:
         properties["outline_style"] = "dash"
     return properties
@@ -153,9 +162,10 @@ def fill_symbol_properties(style: Mapping[str, Any], historical: bool = False) -
 
 def line_symbol_properties(style: Mapping[str, Any], historical: bool = False) -> dict[str, str]:
     """Simple-line properties for a linear class."""
+    width = _number(style, "stroke_width", _DEFAULT_WIDTH)
     properties: dict[str, str] = {
         "line_color": qgis_color(style.get("stroke"), _DEFAULT_STROKE),
-        "line_width": f"{_number(style, 'stroke_width', _DEFAULT_WIDTH):g}",
+        "line_width": f"{width:g}",
         "line_width_unit": "Pixel",
         "line_style": "solid",
         "capstyle": "round",
@@ -166,6 +176,8 @@ def line_symbol_properties(style: Mapping[str, Any], historical: bool = False) -
         properties["use_custom_dash"] = "1"
         properties["customdash"] = dash
         properties["customdash_unit"] = "Pixel"
+    if width == 0:
+        properties["line_style"] = _NO_PEN
     if historical:
         properties["line_style"] = "dash"
     return properties
@@ -174,16 +186,19 @@ def line_symbol_properties(style: Mapping[str, Any], historical: bool = False) -
 def marker_symbol_properties(style: Mapping[str, Any], historical: bool = False) -> dict[str, str]:
     """Simple-marker properties for a point class."""
     radius = _number(style, "radius", _DEFAULT_RADIUS)
+    width = _number(style, "stroke_width", 0.5)
     properties = {
         "name": "circle",
         "color": qgis_color(style.get("fill"), _DEFAULT_STROKE),
         "outline_color": qgis_color(style.get("stroke"), _DEFAULT_STROKE),
-        "outline_width": f"{_number(style, 'stroke_width', 0.5):g}",
+        "outline_width": f"{width:g}",
         "outline_width_unit": "Pixel",
         # radius -> diameter. See the module docstring.
         "size": f"{radius * 2:g}",
         "size_unit": "Pixel",
     }
+    if width == 0:
+        properties["outline_style"] = _NO_PEN
     if historical:
         properties["outline_style"] = "dash"
     return properties
