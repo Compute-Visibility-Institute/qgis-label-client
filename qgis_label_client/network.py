@@ -270,15 +270,20 @@ def request_json(
     feedback: QgsFeedback | None = None,
     accept: str = "application/json",
     track: str = "",
+    store: bool = True,
 ) -> Any:
     """GET `url` and parse the response as JSON. Call only from a worker thread.
 
     `feedback` is threaded through so a cancelled task actually aborts the socket rather
-    than finishing the download and discarding it.
+    than finishing the download and discarding it. ``store=False`` keeps the response out
+    of QGIS's HTTP disk cache: for a body that is itself a credential, such as signed URLs.
     """
     request, fetcher = _prepare(url, accept, authcfg, track)
+    if not store:
+        request.setAttribute(QNetworkRequest.Attribute.CacheSaveControlAttribute, False)
     # forceRefresh=True: signed URLs and as-of views must never come from the HTTP cache.
-    # A cached class registry is merely stale; a cached signed URL is expired.
+    # A cached class registry is merely stale; a cached signed URL is expired. Loading
+    # and saving are separate switches: this one only stops the load.
     error = fetcher.get(request, True, feedback)
     return _read(fetcher, error, url).json()
 

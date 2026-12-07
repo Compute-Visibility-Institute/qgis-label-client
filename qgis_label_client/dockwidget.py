@@ -48,6 +48,7 @@ from . import __version__
 from .core import recorded
 from .core.asof import AsOfMechanism
 from .core.collections import CollectionGroup
+from .core.imagerysource import ASSET_LABELS, DEFAULT_ASSET, STREAM_LIMIT
 from .core.registry import ClassRegistry
 from .core.tracks import Track, resolve
 from .settings import PLACEHOLDER_API_URL
@@ -200,6 +201,15 @@ class LabelClientDock(QDockWidget):
     coverageRequested = pyqtSignal()
     publishRequested = pyqtSignal()
     trackChanged = pyqtSignal(str)
+    #: Load or refresh the outlines of every capture in the imagery catalog.
+    imageryFootprintsRequested = pyqtSignal()
+    #: Add the combined imagery layer for this rendering; for analysis, the selected
+    #: footprints (or the images in view) as separate layers.
+    imageryStreamRequested = pyqtSignal(str)
+    imageryCacheClearRequested = pyqtSignal()
+    #: Leave the selected footprints' images out of the combined layer, or bring all back.
+    imageryHideSelectedRequested = pyqtSignal()
+    imageryShowAllRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(f"CVI Label Client — v{__version__}", parent)
@@ -246,6 +256,7 @@ class LabelClientDock(QDockWidget):
         self.track_banner.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(self.track_banner)
         layout.addWidget(self._build_collections_group(container))
+        layout.addWidget(self._build_imagery_group(container))
         layout.addWidget(self._build_asof_group(container))
         # Immediately below, and never inside it. Two time axes, two boxes -- see
         # _build_recorded_group.
@@ -451,6 +462,77 @@ class LabelClientDock(QDockWidget):
         self.remove_unused_fields_checkbox.toggled.connect(self.removeUnusedFieldsChanged)
         layout.addWidget(self.remove_unused_fields_checkbox)
         return group
+
+    def _build_imagery_group(self, parent: QWidget) -> QWidget:
+        group = _collapsible("Imagery", parent)
+        layout = QVBoxLayout(group)
+
+        hint = QLabel(
+            "Stream purchased imagery from the server. Only the parts in view are "
+            "downloaded, at the detail the zoom needs.",
+            group,
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.imagery_footprints_button = QPushButton("Show imagery footprints", group)
+        self.imagery_footprints_button.setToolTip(
+            "Add or refresh a layer outlining every image in the catalog, with a marker "
+            "at each centre when zoomed far out."
+        )
+        self.imagery_footprints_button.clicked.connect(self.imageryFootprintsRequested)
+        layout.addWidget(self.imagery_footprints_button)
+
+        self.imagery_asset_combo = QComboBox(group)
+        self.imagery_asset_combo.setToolTip(
+            "Visual and NIR draw every image in one layer. Analysis (4-band) opens each "
+            "selected image as its own layer, with its raw bands."
+        )
+        for key in ("visual", "nir", "analysis"):
+            self.imagery_asset_combo.addItem(ASSET_LABELS[key], key)
+        layout.addWidget(self.imagery_asset_combo)
+
+        self.imagery_stream_button = QPushButton("Add imagery layer", group)
+        self.imagery_stream_button.setToolTip(
+            "Visual or NIR: one layer drawing every image you can access, finer images on "
+            "top, fetched tile by tile for the view. Analysis: the selected footprints, or "
+            f"the newest images in view (up to {STREAM_LIMIT}), each as its own layer."
+        )
+        self.imagery_stream_button.clicked.connect(
+            lambda: self.imageryStreamRequested.emit(self.imagery_asset())
+        )
+        layout.addWidget(self.imagery_stream_button)
+
+        visibility = QHBoxLayout()
+        self.imagery_hide_button = QPushButton("Hide selected images", group)
+        self.imagery_hide_button.setToolTip(
+            "Leave the images of the selected footprints out of the imagery layer."
+        )
+        self.imagery_hide_button.clicked.connect(self.imageryHideSelectedRequested)
+        visibility.addWidget(self.imagery_hide_button)
+        self.imagery_show_all_button = QPushButton("Show all images", group)
+        self.imagery_show_all_button.clicked.connect(self.imageryShowAllRequested)
+        visibility.addWidget(self.imagery_show_all_button)
+        layout.addLayout(visibility)
+
+        self.imagery_cache_label = QLabel("", group)
+        self.imagery_cache_label.setWordWrap(True)
+        self.imagery_cache_label.setToolTip(
+            "Streamed pieces of images are kept on this computer up to this size, least "
+            "recently viewed first out, and deleted when you sign out."
+        )
+        layout.addWidget(self.imagery_cache_label)
+
+        self.imagery_clear_button = QPushButton("Clear imagery cache", group)
+        self.imagery_clear_button.clicked.connect(self.imageryCacheClearRequested)
+        layout.addWidget(self.imagery_clear_button)
+        return group
+
+    def imagery_asset(self) -> str:
+        return str(self.imagery_asset_combo.currentData() or DEFAULT_ASSET)
+
+    def set_imagery_cache(self, message: str) -> None:
+        self.imagery_cache_label.setText(message)
 
     def _build_reference_group(self, parent: QWidget) -> QWidget:
         group = _collapsible("Advanced reference layers", parent, collapsed=True)
@@ -704,8 +786,13 @@ class LabelClientDock(QDockWidget):
         for widget in (
             self.load_reference_button,
             self.apply_asof_button,
+            self.imagery_footprints_button,
+            self.imagery_stream_button,
+            self.imagery_hide_button,
+            self.imagery_show_all_button,
         ):
             widget.setEnabled(available)
+        self.imagery_clear_button.setEnabled(not self._busy)
         self._sync_qa_visibility()
         self.load_readonly_button.setEnabled(available and bool(self._readonly_collection_ids))
         self.load_button.setEnabled(

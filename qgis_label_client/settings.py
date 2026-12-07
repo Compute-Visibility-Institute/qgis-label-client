@@ -109,6 +109,12 @@ DEFAULTS: dict[str, Any] = {
     # per scene. Session start is exactly when a project's raster layers are all dead at
     # the same time.
     "signed_urls_path": "v1/imagery/signed-urls",
+    # The imagery catalog: footprints and descriptions of every capture, newest first.
+    # Metadata only; pixels are streamed separately, through signed URLs.
+    "imagery_catalog_path": "v1/imagery/catalog",
+    # Ceiling, in MB, of the on-disk cache of streamed imagery chunks. Least recently
+    # used chunks are evicted past it, and the whole cache is removed on sign-out.
+    "imagery_cache_mb": 1024,
     # What this deployment can do. Read once before a publish run, to find out whether the
     # backend offers the atomic bulk create and, if it does, the two numbers needed to
     # chunk against it. Same namespace argument as the three paths above.
