@@ -4,7 +4,7 @@ qgisMinimumVersion=3.44
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Connect QGIS to an OGC API - Features labeling backend with Google sign-in, editable class layers and original attribute columns on supported servers, local edit recovery, and historical views.
-version=0.3.17
+version=0.4.0
 author=Compute Visibility Institute
 email=opensource@example.org
 
@@ -30,7 +30,10 @@ about=Connects QGIS to a labeling platform that serves OGC API - Features (Parts
       the founding dataset, previewing the class mapping, the damaged names and the missing
       survey coverage before anything is sent; supported layer styles can initialize
       a class's style when the server is awaiting a QGIS upload;
-    * keeps local edit recovery journals and offers Push all local after reconnecting.
+    * keeps local edit recovery journals and offers Push all local after reconnecting;
+    * streams the imagery stored on the server without downloading whole files: one
+      combined layer drawn tile by tile for the view, footprints of every capture, and an
+      on-disk cache capped at 1 GB that is emptied on sign-out.
     .
     Licensed under GPL v2 or later, as required for QGIS plugins. Account credentials stay
     in the QGIS authentication database. The backend URL is configurable.
