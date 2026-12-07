@@ -59,6 +59,7 @@ from .core.tracks import Track
 from .core.tracks import resolve as resolve_track
 from .dockwidget import LabelClientDock
 from .historydialog import HistoryDialog
+from .imagerystream import ImageryStreaming
 from .log import log, log_error, log_warning
 from .publishdialog import PublishDialog, PublishReportDialog
 from .settings import PluginSettings
@@ -133,6 +134,9 @@ class LabelClientPlugin:
         self.startup = StartupConnection(self)
         self.pending = None
         self.push_local = None
+        # Streamed imagery: a loopback proxy, a chunk cache and the footprints layer.
+        # Nothing starts until a streamed layer is added or read from a project.
+        self.imagery = ImageryStreaming(self)
 
         self.dock: LabelClientDock | None = None
         self.registry: ClassRegistry | None = None
@@ -264,6 +268,10 @@ class LabelClientPlugin:
         # the analyst touches anything.
         self._arm_refresh_timer()
         self._refresh_access()
+        # Before the startup prompt, so a project opened at startup already has its
+        # streamed sources rewritten to this session's proxy.
+        self.imagery.closed = False
+        self.imagery.install()
         self.startup.install(MENU_NAME)
         from .pending import PendingEdits
 
@@ -298,6 +306,7 @@ class LabelClientPlugin:
     def unload(self) -> None:
         """Detach everything. QGIS cleans up nothing."""
         self.startup.close()
+        self.imagery.close()
         if self.push_local is not None:
             self.push_local.close()
         if self.pending is not None:
@@ -381,6 +390,11 @@ class LabelClientPlugin:
         self.dock.coverageRequested.connect(self.check_coverage)
         self.dock.publishRequested.connect(self.publish_local_layers)
         self.dock.trackChanged.connect(self.set_track)
+        self.dock.imageryFootprintsRequested.connect(lambda: self.imagery.show_footprints())
+        self.dock.imageryStreamRequested.connect(self.imagery.stream_requested)
+        self.dock.imageryCacheClearRequested.connect(self.imagery.clear_cache)
+        self.dock.imageryHideSelectedRequested.connect(self.imagery.hide_selected)
+        self.dock.imageryShowAllRequested.connect(self.imagery.show_all)
 
     def _restore_settings(self) -> None:
         if self.dock is None:
@@ -595,9 +609,16 @@ class LabelClientPlugin:
             layer_tools.refresh_plugin_layer_title(layer)
         self._warn_saved_valid_time()
         self._refresh_access()
+        # Footprints are a scratch layer whose features a project file does not keep.
+        self.imagery.on_project_read()
 
     def _on_project_layer_loaded(self, *_args) -> None:
+        starting = not self._project_reading
         self._project_reading = True
+        if starting:
+            # First signal of a project read: QGIS is about to open its layers one by one
+            # on this thread, so streamed images are confirmed together, now.
+            self.imagery.prefetch_project()
 
     def _on_layers_added(self, layers) -> None:
         """Watch added plugin layers and queue them for the stale-date check: a .qlr, a
@@ -827,6 +848,8 @@ class LabelClientPlugin:
 
     def _write_class_layer_source(self, layer, element, document):
         """Save local field definitions without rebuilding an active edit buffer."""
+        # Streamed imagery is saved without this session's proxy port and token.
+        self.imagery.write_layer_source(layer, element, document)
         if layer.providerType() != layer_tools.CLASS_PROVIDER or not layer.dataProvider():
             return
         source = element.firstChildElement("datasource")
@@ -932,6 +955,9 @@ class LabelClientPlugin:
         self._refresh_credential(quiet=True)
 
     def _refresh_auth_label(self) -> None:
+        # Every change of sign-in passes through here, so the imagery stream learns of it
+        # here: a new account drops the old grants, a renewal reconnects failed layers.
+        self.imagery.update_identity()
         self.startup.update_status()
         if self.dock is None:
             return
@@ -1644,6 +1670,9 @@ class LabelClientPlugin:
                 log_warning(str(exc))
         self.settings.set_authcfg_by_track({})
         self.settings.clear_oauth_session()
+        # Licensed pixels do not outlive the sign-in: every grant is forgotten and every
+        # cached chunk deleted, and open streamed layers stop drawing.
+        self.imagery.sign_out()
         self._advance_session()
         self._write_access = None
         self._access_context = None

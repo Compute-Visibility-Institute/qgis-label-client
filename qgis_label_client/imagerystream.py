@@ -1,0 +1,1660 @@
+"""Streaming the imagery library into QGIS, and showing where it is.
+
+THE MOVING PARTS
+
+* :class:`~.core.imageryproxy.ImageryProxy` -- a loopback HTTP server. Streamed raster
+  layers are ordinary GDAL layers reading ``/vsicurl/http://127.0.0.1:<port>/<token>/...``.
+* :class:`~.core.streaming.StreamService` -- serves each byte range GDAL asks for from the
+  :class:`~.core.chunkcache.ChunkCache` on disk, fetching the missing chunks from storage
+  through signed URLs the API mints for the signed-in account.
+* :class:`ImageryStreaming` (here) -- starts those lazily, tells them who is signed in,
+  rewrites streamed sources in project files, builds the footprints layer and the
+  streamed layers, and empties everything on sign-out.
+
+WHAT IS DOWNLOADED
+
+Never a whole image. GDAL reads the COG header, chooses the pyramid level that matches
+the zoom and reads only the tiles in view; those ranges are all that reaches the disk
+cache, which is capped (1 GB by default) and evicts least-recently-used chunks. A layer
+whose pyramid is too shallow to be read cheaply from far away is limited to the scales
+where it is (:func:`~.core.imagerysource.zoom_out_limit`).
+
+THREADS, AND THE MAIN THREAD IN PARTICULAR
+
+QGIS opens raster layers on its main thread, and GDAL's open waits for the proxy. So every
+open this module starts is prepared first in a task -- access confirmed, header cached --
+and only then handed to QGIS; a saved project's layers open from the cache, with access
+confirmed in the background. Storage and API requests run on small pools of long-lived
+threads, so each keeps one ``QgsNetworkAccessManager``: the user's proxy settings,
+certificate exceptions and the authentication database apply as they do everywhere else
+in the plugin. Everything that touches layers or widgets runs on the main thread.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+import zipfile
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from qgis.core import (
+    Qgis,
+    QgsApplication,
+    QgsCentroidFillSymbolLayer,
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsDataProvider,
+    QgsDataSourceUri,
+    QgsFeature,
+    QgsFillSymbol,
+    QgsGeometry,
+    QgsLayerTreeLayer,
+    QgsMarkerSymbol,
+    QgsNetworkAccessManager,
+    QgsPathResolver,
+    QgsProject,
+    QgsProperty,
+    QgsRasterLayer,
+    QgsSingleSymbolRenderer,
+    QgsSymbolLayer,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtCore import QByteArray, QEventLoop, QObject, QTimer, QUrl, pyqtSignal, pyqtSlot
+from qgis.PyQt.QtNetwork import QNetworkRequest
+from qgis.PyQt.QtXml import QDomDocument
+
+from . import auth, client, imagerymosaic, netreset, network, validtime
+from .core import imagerysource as rules
+from .core.assets import ASSET_KEY_PROPERTY, CAPTURED_AT_PROPERTY
+from .core.chunkcache import ChunkCache
+from .core.errors import BackendError
+from .core.imageryproxy import ImageryProxy
+from .core.imagerysource import STREAM_LIMIT, CaptureRecord, TileRef
+from .core.streaming import (
+    AssetRef,
+    ClosedError,
+    Grant,
+    NotFoundError,
+    NotPermittedError,
+    NotSignedInError,
+    StreamError,
+    StreamService,
+    Upstream,
+    UpstreamFailedError,
+    content_range_total,
+)
+from .core.validtime import CaptureRef
+from .log import log, log_warning
+
+#: Requested lifetime of one signed URL. Renewed five minutes before it runs out.
+SIGNED_URL_TTL_S = 3600
+
+#: Long-lived threads for storage and API requests, and for background confirmations.
+FETCH_WORKERS = 6
+CONFIRM_WORKERS = 4
+
+#: Per storage request, at most. Always kept below QGIS's own network timeout: QGIS logs
+#: the full URL of a request it times out itself, and this URL carries a signature.
+STORAGE_TIMEOUT_MS = 45_000
+
+
+def _storage_timeout_ms() -> int:
+    try:
+        qgis_timeout = int(QgsNetworkAccessManager.timeout())
+    except (TypeError, ValueError):
+        qgis_timeout = 0
+    if qgis_timeout <= 0:
+        return STORAGE_TIMEOUT_MS
+    return max(1_000, min(STORAGE_TIMEOUT_MS, qgis_timeout - 5_000))
+
+
+#: Most footprints one selection may stream at once.
+SELECTION_LIMIT = 20
+
+#: Catalog paging for the footprints layer.
+FOOTPRINT_PAGE = 200
+FOOTPRINT_MAX_PAGES = 50
+
+#: Where the chunk cache lives, under the QGIS profile.
+CACHE_DIRECTORY = ("cvi-label-client", "imagery-cache")
+
+FOOTPRINTS_PROPERTY = "cvi/imagery_footprints"
+GROUP_PROPERTY = "cvi/imagery_group"
+GROUP_NAME = "CVI imagery"
+FOOTPRINTS_NAME = "Imagery footprints"
+
+#: QGIS's own flag: do not warn about this scratch layer's contents on project close.
+#: The footprints are re-read from the server whenever the project opens.
+_SKIP_MEMORY_CHECK = "skipMemoryLayersCheck"
+
+_FOOTPRINT_FIELDS = (
+    ("capture_id", "string"),
+    ("stac_id", "string"),
+    ("title", "string"),
+    ("acquired_utc", "string"),
+    ("supplier", "string"),
+    ("platform", "string"),
+    ("gsd_m", "double"),
+    ("assets", "string"),
+    # 1 while the image is drawn in the combined layer, 0 once left out of it.
+    ("shown", "integer"),
+)
+
+#: Names of the combined layer, by rendering.
+MOSAIC_NAMES = {"visual": "CVI imagery · Visual", "nir": "CVI imagery · NIR"}
+
+#: Where the left-out images are remembered: in the project, beside its layers.
+_PROJECT_SCOPE = "cvi-label-client"
+_HIDDEN_KEY = "imagery_hidden"
+
+#: Footprints get a marker at their centre when zoomed out past this scale, so a 3 km
+#: scene is still findable on a map of the whole country.
+_MARKER_SCALE = 250_000
+
+#: Wait before retrying layers that failed to open on a server error.
+_RECONNECT_DELAY_MS = 30_000
+
+#: GDAL settings for the proxy's URLs only (path-specific, never global).
+_GDAL_OPTIONS = {
+    # No directory listing, so no probing for .aux.xml/.ovr/.msk sidecars that do not exist.
+    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+    # Loopback must never be sent to a configured HTTP proxy. Empty disables it for curl.
+    "GDAL_HTTP_PROXY": "",
+    "GDAL_HTTP_TIMEOUT": "60",
+    "GDAL_HTTP_MAX_RETRY": "2",
+    "GDAL_HTTP_RETRY_DELAY": "1",
+}
+
+
+# --- storage ------------------------------------------------------------------------------
+
+
+def fetch_range(url: str, first: int, last: int) -> Upstream:
+    """One range request to storage, through the QGIS network stack. Pool thread only.
+
+    Not through ``QgsBlockingNetworkRequest``: that logs a failed request's error text,
+    which quotes the full URL -- and this URL is a credential. Going to the network
+    manager directly keeps the proxy settings, certificate exceptions and SSL handling,
+    and leaves the wording of failures to this function. No ``authcfg``: the signed URL
+    is the credential, and the API's bearer token must never be sent to storage. The
+    response is kept out of QGIS's HTTP cache -- the chunk cache is the only place
+    streamed bytes are written, so clearing it clears them.
+    """
+    netreset.drop_stale_connections()
+    request = QNetworkRequest(QUrl.fromEncoded(QByteArray(url.encode("ascii"))))
+    request.setRawHeader(b"Range", f"bytes={first}-{last}".encode("ascii"))
+    request.setRawHeader(b"User-Agent", network.USER_AGENT.encode("ascii"))
+    request.setAttribute(QNetworkRequest.Attribute.CacheSaveControlAttribute, False)
+    request.setAttribute(
+        QNetworkRequest.Attribute.CacheLoadControlAttribute,
+        QNetworkRequest.CacheLoadControl.AlwaysNetwork,
+    )
+    request.setTransferTimeout(_storage_timeout_ms())
+    reply = QgsNetworkAccessManager.instance().get(request)
+    try:
+        if not reply.isFinished():
+            loop = QEventLoop()
+            reply.finished.connect(loop.quit)
+            loop.exec()
+        status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+        status = int(status) if status is not None else 0
+        if not status:
+            raise UpstreamFailedError(
+                "Could not reach imagery storage: "
+                + rules.scrub(reply.errorString() or "no response")
+            )
+
+        def header(name: bytes) -> str:
+            return bytes(reply.rawHeader(name)).decode("ascii", errors="replace").strip()
+
+        return Upstream(
+            status=status,
+            body=bytes(reply.readAll()) if status in (200, 206) else b"",
+            total=content_range_total(header(b"Content-Range")),
+            version=header(b"x-goog-generation") or header(b"ETag"),
+        )
+    finally:
+        reply.deleteLater()
+
+
+# --- GDAL --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Probe:
+    width: int
+    height: int
+    overviews: tuple[tuple[int, int], ...]
+    pixel_size_m: float | None
+
+
+def probe(source: str) -> Probe:
+    """Open a streamed source with GDAL off the main thread, and warm what QGIS reads first.
+
+    QGIS opens a raster layer -- and computes its default contrast stretch from the
+    coarsest pyramid level -- on the main thread. Doing both here first puts the header
+    and that level in the caches, so adding the layer does not freeze the window.
+    """
+    from osgeo import gdal
+
+    try:
+        dataset = gdal.OpenEx(source, gdal.OF_RASTER | gdal.OF_READONLY)
+    except RuntimeError as exc:  # raised instead of None when GDAL exceptions are on
+        raise StreamError(rules.scrub(str(exc))) from None
+    if dataset is None:
+        raise StreamError(rules.scrub(gdal.GetLastErrorMsg() or "GDAL could not open it."))
+    try:
+        width, height = dataset.RasterXSize, dataset.RasterYSize
+        band = dataset.GetRasterBand(1)
+        overviews = tuple(
+            (band.GetOverview(i).XSize, band.GetOverview(i).YSize)
+            for i in range(band.GetOverviewCount())
+        )
+        pixel: float | None = None
+        geo = dataset.GetGeoTransform(can_return_null=True)
+        if geo:
+            size = abs(geo[1])
+            srs = dataset.GetSpatialRef()
+            if srs is not None and srs.IsGeographic():
+                pixel = size * 111_320.0
+            elif srs is not None and srs.IsProjected():
+                pixel = size * srs.GetLinearUnits()
+            else:
+                pixel = size
+        levels = [*overviews, (width, height)]
+        coarse_w, coarse_h = min(levels, key=lambda level: level[0] * level[1])
+        if coarse_w * coarse_h <= 1024 * 1024:
+            with suppress(RuntimeError):
+                dataset.ReadRaster(0, 0, width, height, buf_xsize=coarse_w, buf_ysize=coarse_h)
+        return Probe(width, height, overviews, pixel)
+    finally:
+        dataset = None
+
+
+def _gdal():
+    try:
+        from osgeo import gdal
+    except ImportError:
+        return None
+    return gdal
+
+
+def _configure_gdal(prefix: str) -> None:
+    gdal = _gdal()
+    if gdal is None:
+        return
+    setter = getattr(gdal, "SetPathSpecificOption", None) or getattr(gdal, "SetCredential", None)
+    if setter is None:
+        return
+    for key, value in _GDAL_OPTIONS.items():
+        with suppress(Exception):
+            setter("/vsicurl/" + prefix, key, value)
+
+
+def _forget_gdal(prefix: str, *, options: bool = False) -> None:
+    """Drop GDAL's in-memory cache for the proxy's URLs: bytes, sizes, and failed opens."""
+    gdal = _gdal()
+    if gdal is None or not prefix:
+        return
+    with suppress(Exception):
+        gdal.VSICurlPartialClearCache("/vsicurl/" + prefix)
+    if options:
+        clear = getattr(gdal, "ClearPathSpecificOptions", None) or getattr(
+            gdal, "ClearCredentials", None
+        )
+        if clear is not None:
+            with suppress(Exception):
+                clear("/vsicurl/" + prefix)
+
+
+# --- the main-thread side -------------------------------------------------------------------
+
+
+class _Relay(QObject):
+    """Carries a proxy-thread problem to the main thread (queued, by thread affinity)."""
+
+    problem = pyqtSignal(str, str, int, str)
+
+    def __init__(self, callback) -> None:
+        super().__init__()
+        self._callback = callback
+        self.problem.connect(self._deliver)
+
+    @pyqtSlot(str, str, int, str)
+    def _deliver(self, capture_id: str, asset: str, status: int, message: str) -> None:
+        self._callback(capture_id, asset, status, message)
+
+
+@dataclass(frozen=True)
+class _Identity:
+    base_url: str
+    authcfg: str
+    account: str
+    signed_urls_path: str
+    catalog_path: str
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.base_url, self.account, self.authcfg)
+
+    @property
+    def owner(self) -> str:
+        """Who the chunk cache belongs to: one account on one backend, hashed."""
+        text = f"{self.base_url}\n{self.account}"
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _flag(layer, name: str) -> bool:
+    getter = getattr(layer, "customProperty", None)
+    if getter is None:
+        return False
+    value = getter(name, False)
+    return value is True or (isinstance(value, str) and value.lower() == "true")
+
+
+def streamed_layers(project: QgsProject | None = None) -> list[tuple[QgsRasterLayer, AssetRef]]:
+    """Every layer in the project that streams through this plugin, with its asset."""
+    project = QgsProject.instance() if project is None else project
+    found = []
+    for layer in project.mapLayers().values():
+        source = getattr(layer, "source", None)
+        ref = rules.parse_source(source()) if callable(source) else None
+        if ref is not None and layer.type() == Qgis.LayerType.Raster:
+            found.append((layer, ref))
+    return found
+
+
+def _usable(layer) -> bool:
+    """A layer that opened and whose provider still has its dataset."""
+    if not layer.isValid():
+        return False
+    provider = layer.dataProvider()
+    return provider is not None and provider.isValid()
+
+
+def _mosaic_asset(layer) -> str:
+    getter = getattr(layer, "customProperty", None)
+    value = getter(rules.MOSAIC_PROPERTY, "") if getter is not None else ""
+    return value if isinstance(value, str) else ""
+
+
+def mosaic_layers(project: QgsProject | None = None) -> list[QgsRasterLayer]:
+    """The combined imagery layers in the project, one per rendering."""
+    project = QgsProject.instance() if project is None else project
+    return [layer for layer in project.mapLayers().values() if _mosaic_asset(layer)]
+
+
+def _instant(text: str) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def footprints_layer(project: QgsProject | None = None) -> QgsVectorLayer | None:
+    project = QgsProject.instance() if project is None else project
+    for layer in project.mapLayers().values():
+        if _flag(layer, FOOTPRINTS_PROPERTY):
+            return layer
+    return None
+
+
+def _record_from_feature(feature) -> CaptureRecord | None:
+    def text(name: str) -> str:
+        value = feature[name]
+        if value is None or _is_null(value):
+            return ""
+        return str(value).strip()
+
+    capture_id = text("capture_id").lower()
+    if not rules.valid_capture_id(capture_id):
+        return None
+    gsd = feature["gsd_m"]
+    return CaptureRecord(
+        capture_id=capture_id,
+        stac_id=text("stac_id"),
+        title=text("title"),
+        acquired=text("acquired_utc"),
+        supplier=text("supplier"),
+        platform=text("platform"),
+        gsd=float(gsd) if isinstance(gsd, (int, float)) else None,
+        assets=tuple(part for part in text("assets").split(",") if part),
+    )
+
+
+def _is_null(value) -> bool:
+    try:
+        from qgis.core import QgsVariantUtils
+
+        return bool(QgsVariantUtils.isNull(value))
+    except Exception:  # noqa: BLE001 - an unknown value is simply not null
+        return False
+
+
+def _style_of(layer) -> QDomDocument | None:
+    """The layer's style, so a re-point cannot quietly reset a NIR band combination.
+
+    A layer that failed to open with its project has no live renderer to export; its
+    saved one is in the project XML QGIS kept for it, and is rebuilt from there.
+    """
+    document = QDomDocument()
+    if layer.isValid():
+        layer.exportNamedStyle(document)
+        return document
+    getter = getattr(layer, "originalXmlProperties", None)
+    text = rules.style_from_layer_xml(getter() if callable(getter) else "", Qgis.version())
+    if not text:
+        return None
+    document.setContent(text)
+    return document if document.documentElement().tagName() == "qgis" else None
+
+
+def _project_text(path: str) -> str:
+    """A project file's XML, from a .qgs or the .qgs inside a .qgz; empty if unreadable."""
+    if not path:
+        return ""
+    try:
+        if path.lower().endswith(".qgz"):
+            with zipfile.ZipFile(path) as archive:
+                names = [name for name in archive.namelist() if name.lower().endswith(".qgs")]
+                if not names:
+                    return ""
+                return archive.read(names[0]).decode("utf-8", errors="replace")
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return ""
+
+
+def _repoint(layer, source: str, style: QDomDocument | None) -> bool:
+    layer.setDataSource(source, layer.name(), "gdal", QgsDataProvider.ProviderOptions())
+    if not layer.isValid():
+        return False
+    if style is not None:
+        restored, message = layer.importNamedStyle(style)
+        if not restored:
+            log_warning(f"Renderer not restored on {layer.name()!r}: {message}")
+    layer.triggerRepaint()
+    return True
+
+
+class ImageryStreaming:
+    """Owns the proxy, the cache and the imagery layers for one plugin load."""
+
+    def __init__(self, plugin) -> None:
+        self.plugin = plugin
+        self._lock = threading.Lock()
+        self._identity: _Identity | None = None
+        self._cache_store: ChunkCache | None = None
+        self._service: StreamService | None = None
+        self._proxy: ImageryProxy | None = None
+        self._pools: list[ThreadPoolExecutor] = []
+        self._relay: _Relay | None = None
+        self._seen: dict[tuple[int, str], float] = {}
+        self._renewal_asked_at = 0.0
+        self._needs_reconnect = False
+        self._reconnect_scheduled = False
+        #: Styles of layers closed on sign-out, restored when they reopen.
+        self._styles: dict[str, QDomDocument] = {}
+        #: Layer ids being reopened by a task, so two tasks never race on one layer, and
+        #: ids asked for meanwhile, reopened when that task ends.
+        self._reopening: set[str] = set()
+        self._reopen_queued: set[str] = set()
+        # The combined layer: the catalog it draws from, what is left out of it, and a
+        # generation in its tile URLs that moves whenever what it shows changes, so QGIS
+        # never keeps drawing tiles it cached from before.
+        self._records: tuple[CaptureRecord, ...] | None = None
+        self._hidden: set[str] = set()
+        self._refused: set[str] = set()
+        self._index = rules.MosaicIndex()
+        self._generation = 1
+        self._tiles = rules.TileMemory()
+        self.closed = False
+
+    # --- lifecycle ---------------------------------------------------------------------
+
+    def install(self) -> None:
+        self._relay = _Relay(self._on_problem)
+        teardown = self.plugin.teardown
+        reader = QgsPathResolver.setPathPreprocessor(self._read_source)
+        teardown.add(
+            "imagery source preprocessor", lambda: QgsPathResolver.removePathPreprocessor(reader)
+        )
+        writer = QgsPathResolver.setPathWriter(self._write_source)
+        teardown.add("imagery source writer", lambda: QgsPathResolver.removePathWriter(writer))
+        # A label drawn over the combined layer takes its date from the image under the
+        # view, which only this module knows.
+        validtime.set_mosaic_resolver(self._capture_in_view)
+        teardown.add("imagery valid-time source", lambda: validtime.set_mosaic_resolver(None))
+        self.update_identity()
+        self._rebase_open_layers()
+        self.refresh_cache_label()
+
+    def close(self) -> None:
+        self.closed = True
+        with self._lock:
+            proxy, self._proxy = self._proxy, None
+            service, self._service = self._service, None
+            pools, self._pools = self._pools, []
+        if service is not None:
+            service.close()
+        if proxy is not None:
+            _forget_gdal(proxy.prefix, options=True)
+            proxy.close()
+        for pool in pools:
+            pool.shutdown(wait=False, cancel_futures=True)
+        self._relay = None
+        self._reopening.clear()
+        self._reopen_queued.clear()
+        self._tiles.clear()
+
+    def _cache(self) -> ChunkCache:
+        """The one cache instance, so its index is scanned from disk once per load."""
+        with self._lock:
+            if self._cache_store is None:
+                megabytes = max(0, int(self.plugin.settings.get("imagery_cache_mb")))
+                self._cache_store = ChunkCache(
+                    Path(QgsApplication.qgisSettingsDirPath()).joinpath(*CACHE_DIRECTORY),
+                    budget_bytes=megabytes * 1024 * 1024,
+                )
+            return self._cache_store
+
+    def ensure_started(self) -> ImageryProxy:
+        """Start the fetch pools, the service and the proxy, once. Any thread."""
+        cache = self._cache()
+        with self._lock:
+            if self.closed:
+                raise StreamError("The plugin is unloading.")
+            if self._proxy is not None:
+                return self._proxy
+            fetch_pool = ThreadPoolExecutor(FETCH_WORKERS, thread_name_prefix="cvi-imagery-fetch")
+            # Separate from the fetch pool: a confirmation waits on fetches, and must never
+            # hold a fetch thread while doing so.
+            confirm_pool = ThreadPoolExecutor(
+                CONFIRM_WORKERS, thread_name_prefix="cvi-imagery-confirm"
+            )
+
+            def sign(ref: AssetRef) -> Grant:
+                return fetch_pool.submit(self._sign, ref).result()
+
+            def fetch(url: str, first: int, last: int) -> Upstream:
+                return fetch_pool.submit(fetch_range, url, first, last).result()
+
+            service = StreamService(
+                cache,
+                sign,
+                fetch,
+                signed_in=lambda: self._current() is not None,
+                spawn=confirm_pool.submit,
+                on_problem=self._problem_from_thread,
+            )
+            proxy = ImageryProxy(
+                service, on_problem=self._problem_from_thread, tiles=self._render_tile
+            )
+            # Before the proxy is published: nothing may open a layer without these.
+            _configure_gdal(proxy.prefix)
+            self._pools = [fetch_pool, confirm_pool]
+            self._service, self._proxy = service, proxy
+            identity = self._identity
+        if identity is not None:
+            cache.bind_owner(identity.owner)
+        log("Imagery streaming started on a local port.")
+        return proxy
+
+    # --- identity --------------------------------------------------------------------------
+
+    def update_identity(self) -> None:
+        """Re-read who is signed in. Main thread; called whenever the sign-in changes."""
+        settings = self.plugin.settings
+        authcfg = settings.authcfg_for("")
+        base_url = settings.api_base_url
+        identity = (
+            _Identity(
+                base_url=base_url,
+                authcfg=authcfg,
+                account=(settings.oauth_email or "").casefold(),
+                signed_urls_path=str(settings.get("signed_urls_path")),
+                catalog_path=str(settings.get("imagery_catalog_path")),
+            )
+            if authcfg and base_url
+            else None
+        )
+        with self._lock:
+            previous, self._identity = self._identity, identity
+            service = self._service
+            proxy = self._proxy
+        before = previous.key if previous else None
+        after = identity.key if identity else None
+        switched = (
+            previous is not None and identity is not None and previous.owner != identity.owner
+        )
+        if service is not None:
+            if before != after:
+                # Grants belong to one account on one backend. A different one asks again.
+                # First, so nothing downloads with the old grants into the new cache.
+                service.reset()
+            elif identity is not None:
+                # A renewal: failures held while the token was stale may be tried again.
+                service.retry()
+        if identity is not None and (proxy is not None or switched):
+            # Another account's cached pixels are deleted, never shown.
+            self._cache().bind_owner(identity.owner)
+        self._prune_styles()
+        if switched and proxy is not None:
+            # GDAL still holds the previous account's decoded tiles. Reopening the layers
+            # closes those datasets, and confirms the new account's access first.
+            _forget_gdal(proxy.prefix)
+            QTimer.singleShot(
+                0, lambda: self._reopen([layer.id() for layer, _ in streamed_layers()])
+            )
+            return
+        if before != after:
+            # Refusals belonged to the previous sign-in; this one is asked afresh.
+            self._refused.clear()
+        wants_reconnect = before != after or self._needs_reconnect or bool(self._styles)
+        if (
+            identity is not None
+            and wants_reconnect
+            and (self._styles or streamed_layers() or mosaic_layers())
+        ):
+            self._needs_reconnect = False
+            QTimer.singleShot(0, self.reconnect_layers)
+
+    def _prune_styles(self) -> None:
+        """Forget styles kept for layers that are no longer in the project."""
+        if not self._styles:
+            return
+        project = QgsProject.instance()
+        for layer_id in [key for key in self._styles if project.mapLayer(key) is None]:
+            del self._styles[layer_id]
+
+    def _current(self) -> _Identity | None:
+        with self._lock:
+            return self._identity
+
+    def _sign(self, ref: AssetRef) -> Grant:
+        """Ask the API for a signed URL. Pool thread. The API decides who may stream."""
+        identity = self._current()
+        if identity is None:
+            raise NotSignedInError("Sign in to the CVI Label Client to see streamed imagery.")
+        if not auth.master_password_ready(prompt=False):
+            # Never prompt from here: QGIS would ask on the main thread, which may itself
+            # be waiting on this request inside GDAL. The panel's sign-in asks instead.
+            raise NotSignedInError(
+                "Unlock QGIS's password store (sign in from the CVI Label Client panel) "
+                "to see streamed imagery."
+            )
+        try:
+            assets, _expiry = client.fetch_signed_assets(
+                identity.base_url,
+                identity.signed_urls_path,
+                identity.authcfg,
+                capture_ids=[ref.capture_id],
+                asset=ref.asset,
+                ttl=SIGNED_URL_TTL_S,
+            )
+        except BackendError as exc:
+            status = getattr(exc, "status", None)
+            if status == 401:
+                raise NotSignedInError("The sign-in has expired and is being renewed.") from None
+            if status == 403:
+                raise NotPermittedError(str(exc)) from None
+            # An empty asset list is how the API answers a capture without this rendering.
+            if status == 404 or (status is None and "no usable assets" in str(exc)):
+                raise NotFoundError(f"The server offers no {ref.asset!r} image for it.") from None
+            raise UpstreamFailedError(f"Could not get access to the image: {exc}") from None
+        for asset in assets:
+            if (asset.capture_id or "").lower() == ref.capture_id and asset.role == ref.asset:
+                return Grant(
+                    url=asset.url,
+                    identity=asset.gs_uri or asset.object_key or f"{ref.capture_id}/{ref.asset}",
+                    lifetime_s=SIGNED_URL_TTL_S,
+                )
+        raise NotFoundError(f"The server offers no {ref.asset!r} image for it.")
+
+    # --- problems from the proxy and the service ---------------------------------------------
+
+    def _problem_from_thread(self, ref: AssetRef, error: StreamError) -> None:
+        relay = self._relay
+        if relay is not None:
+            relay.problem.emit(
+                ref.capture_id, ref.asset, int(error.status), rules.scrub(str(error))
+            )
+
+    def _first_time(self, key: tuple[int, str], every_s: float) -> bool:
+        now = time.monotonic()
+        if now - self._seen.get(key, -every_s - 1) < every_s:
+            return False
+        self._seen[key] = now
+        return True
+
+    def _on_problem(self, capture_id: str, asset: str, status: int, message: str) -> None:
+        if self.closed:
+            return
+        ref = AssetRef(capture_id, asset)
+        if status == 401:
+            self._needs_reconnect = True
+            if self.plugin.settings.oauth_expires_at:
+                if time.monotonic() - self._renewal_asked_at > 60:
+                    self._renewal_asked_at = time.monotonic()
+                    self.plugin._refresh_credential(quiet=True)
+            elif self._first_time((401, ""), 300):
+                self.plugin._message(
+                    "Streamed imagery needs a sign-in. Sign in from the CVI Label Client panel.",
+                    Qgis.MessageLevel.Warning,
+                )
+            return
+        if status in (403, 404) and capture_id and capture_id not in self._refused:
+            # Leave it out of the combined layer, or every repaint would ask again.
+            self._refused.add(capture_id)
+            self._rebuild_index()
+            self._bump_mosaic()
+        if status == 403:
+            if self._first_time((403, capture_id), 3600):
+                self.plugin._message(
+                    f"Streamed imagery was refused: {message}",
+                    Qgis.MessageLevel.Warning,
+                    escape=True,
+                )
+            return
+        if status == 409:
+            # Replaced on the server: GDAL still holds the old header, so reopen the layer.
+            log(f"Image {capture_id} ({asset}) changed on the server; reopening it.")
+            proxy = self._proxy
+            if proxy is not None:
+                _forget_gdal(proxy.prefix)
+            self._reopen([layer.id() for layer, found in streamed_layers() if found == ref])
+            service = self._service
+            if service is not None and capture_id and mosaic_layers():
+                # The combined layer opens images per tile; it may use the new version once
+                # prepare() has confirmed it, off the main thread, and then redraws.
+                def reopen(_feedback):
+                    with suppress(StreamError):
+                        service.prepare(ref)
+
+                self.plugin.tasks.run(
+                    "Reopen replaced imagery",
+                    reopen,
+                    lambda _result: self._bump_mosaic(),
+                    lambda _message: None,
+                    busy=False,
+                )
+            return
+        if status >= 500 or status == 0:
+            self._schedule_reconnect()
+        if self._first_time((status, ref.key), 120):
+            log_warning(f"Streaming {capture_id} ({asset}) failed: {message}")
+
+    def _schedule_reconnect(self) -> None:
+        """Retry layers that failed to open on a server error, once, a little later."""
+        if self._reconnect_scheduled or not any(
+            not _usable(layer) for layer, _ref in streamed_layers()
+        ):
+            return
+        self._reconnect_scheduled = True
+
+        def run() -> None:
+            self._reconnect_scheduled = False
+            self.reconnect_layers()
+
+        QTimer.singleShot(_RECONNECT_DELAY_MS, run)
+
+    # --- project files ---------------------------------------------------------------------
+
+    def _read_source(self, path: str) -> str:
+        """Path preprocessor: give a saved streamed source this session's port and token."""
+        if self.closed or rules.ROUTE not in path or rules.parse_source(path) is None:
+            return path
+        try:
+            proxy = self.ensure_started()
+        except Exception as exc:  # noqa: BLE001 - a project must still open
+            log_warning(f"Could not start imagery streaming: {exc}")
+            return path
+        return rules.rebase(path, proxy.port, proxy.token)
+
+    @staticmethod
+    def _write_source(path: str) -> str:
+        """Path writer: never save this session's port and token into a project."""
+        return rules.portable(path) if rules.ROUTE in path else path
+
+    def _rebase_open_layers(self) -> None:
+        """After a plugin reload, re-aim layers still pointing at the previous proxy."""
+        layers = streamed_layers()
+        if not layers:
+            return
+        proxy = self.ensure_started()
+        stale = [
+            layer.id()
+            for layer, _ref in layers
+            if rules.rebase(layer.source(), proxy.port, proxy.token) != layer.source()
+        ]
+        self._reopen(stale)
+
+    def on_project_read(self) -> None:
+        self._load_hidden()
+        if mosaic_layers():
+            # The saved tile URL names no live port or token; give it this session's.
+            self._refresh_mosaic_layers()
+        if self._current() is not None and (footprints_layer() is not None or mosaic_layers()):
+            self._load_catalog()
+
+    def write_layer_source(self, layer, element, document) -> None:
+        """Project save: write a streamed layer's source without this session's token."""
+        source = element.firstChildElement("datasource")
+        if source.isNull():
+            return
+        text = source.text()
+        if rules.ROUTE not in text:
+            return
+        saved = rules.portable(text)
+        if saved == text:
+            return
+        while not source.firstChild().isNull():
+            source.removeChild(source.firstChild())
+        source.appendChild(document.createTextNode(saved))
+
+    def prefetch_project(self) -> None:
+        """A project has started loading: confirm all its streamed images together.
+
+        QGIS then opens the layers one by one on its main thread. Each open still waits
+        for its own image if nothing is cached, but the confirmations are already under
+        way in parallel, so a project waits about one round trip rather than one per layer.
+        """
+        if self.closed or self._current() is None:
+            return
+        refs = rules.find_sources(_project_text(QgsProject.instance().fileName()))
+        if not refs:
+            return
+        try:
+            self.ensure_started()
+        except StreamError:
+            return
+        service = self._service
+        if service is not None:
+            for ref in refs:
+                service.warm(ref)
+
+    # --- reopening ---------------------------------------------------------------------------
+
+    def _reopen(self, layer_ids: Iterable[str]) -> None:
+        """Re-point layers at this session's proxy without blocking the main thread.
+
+        Access is confirmed and the header cached by a task first; only then is the layer
+        handed back to QGIS, whose open runs on the main thread.
+        """
+        requested = list(layer_ids)
+        # Asked for while a reopen of the same layer is running: done after it, not dropped.
+        self._reopen_queued.update(
+            layer_id for layer_id in requested if layer_id in self._reopening
+        )
+        wanted = [layer_id for layer_id in requested if layer_id not in self._reopening]
+        if not wanted or self.closed or self._current() is None:
+            return
+        proxy = self.ensure_started()
+        service = self._service
+        project = QgsProject.instance()
+        targets: list[tuple[str, AssetRef]] = []
+        for layer_id in wanted:
+            layer = project.mapLayer(layer_id)
+            ref = rules.parse_source(layer.source()) if layer is not None else None
+            if ref is None:
+                continue
+            if layer_id not in self._styles:
+                style = _style_of(layer)
+                if style is not None:
+                    self._styles[layer_id] = style
+            targets.append((layer_id, ref))
+        if not targets or service is None:
+            return
+        self._reopening.update(layer_id for layer_id, _ref in targets)
+        refs = {ref for _layer_id, ref in targets}
+
+        def work(feedback):
+            opened, failures = set(), {}
+            for ref in refs:
+                if feedback.isCanceled():
+                    break
+                try:
+                    service.prepare(ref)
+                    probe(rules.layer_source(proxy.port, proxy.token, ref))
+                except StreamError as exc:
+                    failures[ref] = str(exc)
+                else:
+                    opened.add(ref)
+            return opened, failures
+
+        def finish() -> None:
+            for layer_id, _ref in targets:
+                self._reopening.discard(layer_id)
+            queued = [
+                layer_id for layer_id in self._reopen_queued if layer_id not in self._reopening
+            ]
+            self._reopen_queued.difference_update(queued)
+            if queued and not self.closed:
+                QTimer.singleShot(0, lambda: self._reopen(queued))
+
+        def done(result) -> None:
+            finish()
+            opened, failures = result
+            current = QgsProject.instance()
+            for layer_id, ref in targets:
+                layer = current.mapLayer(layer_id)
+                if layer is None or ref not in opened:
+                    continue
+                source = rules.rebase(layer.source(), proxy.port, proxy.token)
+                if _repoint(layer, source, self._styles.get(layer_id)):
+                    self._styles.pop(layer_id, None)
+            for ref, message in failures.items():
+                if self._first_time((0, f"reopen:{ref.key}"), 300):
+                    log_warning(f"Could not reopen streamed image {ref.key}: {message}")
+
+        def failed(message) -> None:
+            finish()
+            log_warning(f"Reopening streamed imagery failed: {message}")
+
+        # Delivered even when cancelled from the task manager: finish() must run, or these
+        # layers would be skipped by every later reopen.
+        self.plugin.tasks.run(
+            "Reopen streamed imagery",
+            work,
+            done,
+            failed,
+            deliver_when_cancelled=True,
+            busy=False,
+        )
+
+    def reconnect_layers(self) -> None:
+        """After a sign-in, renewal or server error: reopen the layers that need it."""
+        if self.closed or self._current() is None:
+            return
+        self._prune_styles()
+        if mosaic_layers():
+            if self._records is None:
+                self._load_catalog()  # repaints the combined layer once loaded
+            else:
+                self._bump_mosaic()
+        layers = streamed_layers()
+        if not layers:
+            return
+        proxy = self.ensure_started()
+        # GDAL remembers a failed open as "file not found"; without this it never retries.
+        _forget_gdal(proxy.prefix)
+        broken = [
+            layer.id()
+            for layer, _ref in layers
+            if not _usable(layer)
+            or layer.id() in self._styles
+            # Still aimed at a previous load's proxy, e.g. reloaded while signed out.
+            or rules.rebase(layer.source(), proxy.port, proxy.token) != layer.source()
+        ]
+        for layer, _ref in layers:
+            if layer.id() not in broken:
+                layer.triggerRepaint()
+        self._reopen(broken)
+
+    # --- sign-out and the cache ------------------------------------------------------------
+
+    def sign_out(self) -> None:
+        """Forget every grant, delete every cached chunk, stop drawing streamed layers."""
+        with self._lock:
+            self._identity = None
+            service = self._service
+            proxy = self._proxy
+        if service is not None:
+            service.reset()
+        self._cache().clear()
+        self._tiles.clear()
+        # The catalog is per account too: what one may see is not what another may.
+        self._records = None
+        self._refused.clear()
+        self._rebuild_index()
+        if proxy is not None:
+            _forget_gdal(proxy.prefix)
+            # New tile URLs, so QGIS drops the tiles it holds in memory; with nobody
+            # signed in the new ones come back empty.
+            self._bump_mosaic()
+        # The layers below are about to fail for want of a sign-in, which is the point;
+        # the person who just signed out does not need telling.
+        self._seen[(401, "")] = time.monotonic()
+        # Re-pointing closes GDAL's dataset, and its block cache with it. With nobody
+        # signed in the open fails at once, without the network, so the layer shows as
+        # unavailable rather than drawing licensed pixels; its style is kept for sign-in.
+        for layer, _ref in streamed_layers():
+            style = _style_of(layer)
+            if style is not None:
+                self._styles[layer.id()] = style
+            with suppress(Exception):
+                layer.setDataSource(
+                    layer.source(), layer.name(), "gdal", QgsDataProvider.ProviderOptions()
+                )
+            layer.triggerRepaint()
+        self.refresh_cache_label()
+
+    def clear_cache(self) -> None:
+        self._cache().clear()
+        self.refresh_cache_label()
+        self.plugin._message("Cleared the imagery cache on this computer.")
+
+    def cache_text(self) -> str:
+        cache = self._cache()
+        used = cache.usage() / (1024 * 1024)
+        budget = cache.budget_bytes / (1024 * 1024)
+        return f"Cache on this computer: {used:,.0f} MB of {budget:,.0f} MB."
+
+    def refresh_cache_label(self) -> None:
+        dock = self.plugin.dock
+        if dock is None:
+            return
+        try:
+            dock.set_imagery_cache(self.cache_text())
+        except OSError as exc:
+            dock.set_imagery_cache(f"Cache unavailable: {exc}")
+
+    # --- footprints --------------------------------------------------------------------------
+
+    def show_footprints(self, quiet: bool = False) -> None:
+        if self._current() is None:
+            if not quiet:
+                self.plugin._fail("Sign in first: the imagery catalog needs your account.")
+            return
+        self._load_catalog(footprints=True, announce=not quiet)
+
+    def _load_catalog(
+        self,
+        then: Callable[[], None] | None = None,
+        *,
+        footprints: bool = False,
+        announce: bool = False,
+    ) -> None:
+        """Fetch the catalog, then refresh the footprints and the combined layer."""
+        identity = self._current()
+        if identity is None:
+            return
+
+        def work(feedback):
+            records: list[CaptureRecord] = []
+            offset = 0
+            total = None
+            for _page in range(FOOTPRINT_MAX_PAGES):
+                document = client.fetch_imagery_catalog(
+                    identity.base_url,
+                    identity.catalog_path,
+                    identity.authcfg,
+                    feedback,
+                    offset=offset,
+                    limit=FOOTPRINT_PAGE,
+                )
+                page, next_offset, total = rules.parse_catalog(document)
+                records.extend(page)
+                if next_offset is None or not page or feedback.isCanceled():
+                    break
+                offset = next_offset
+            return records, total
+
+        def done(result):
+            records, total = result
+            self._records = tuple(records)
+            layer = None
+            if footprints or footprints_layer() is not None:
+                layer = self._fill_footprints(records)
+            self._rebuild_index()
+            self._bump_mosaic()
+            if announce and layer is not None:
+                shown = sum(1 for record in records if record.footprint_wkt)
+                more = (
+                    f" The catalog lists {total}; only the newest {len(records)} were loaded."
+                    if total is not None and total > len(records)
+                    else ""
+                )
+                self.plugin._message(
+                    f"Showing {shown} imagery footprint(s) in {layer.name()!r}.{more}",
+                    Qgis.MessageLevel.Success,
+                    escape=True,
+                )
+            if then is not None:
+                then()
+
+        self.plugin._run_read_task("Load the imagery catalog", work, done)
+
+    def _fill_footprints(self, records: Iterable[CaptureRecord]) -> QgsVectorLayer:
+        project = QgsProject.instance()
+        layer = footprints_layer(project)
+        if layer is None:
+            fields = "&".join(f"field={name}:{kind}" for name, kind in _FOOTPRINT_FIELDS)
+            layer = QgsVectorLayer(
+                f"MultiPolygon?crs=EPSG:4326&{fields}&index=yes", FOOTPRINTS_NAME, "memory"
+            )
+            layer.setCustomProperty(FOOTPRINTS_PROPERTY, True)
+            layer.setCustomProperty(_SKIP_MEMORY_CHECK, 1)
+            _style_footprints(layer)
+            project.addMapLayer(layer, False)
+            _imagery_group(project).insertLayer(0, layer)
+        provider = layer.dataProvider()
+        provider.truncate()
+        features = []
+        for record in records:
+            if not record.footprint_wkt:
+                continue
+            feature = QgsFeature(layer.fields())
+            feature.setAttributes(
+                [
+                    record.capture_id,
+                    record.stac_id,
+                    record.title,
+                    record.acquired,
+                    record.supplier,
+                    record.platform,
+                    record.gsd,
+                    ",".join(record.assets),
+                    0 if record.capture_id in self._hidden | self._refused else 1,
+                ]
+            )
+            feature.setGeometry(QgsGeometry.fromWkt(record.footprint_wkt))
+            features.append(feature)
+        provider.addFeatures(features)
+        layer.updateExtents()
+        layer.setReadOnly(True)
+        layer.triggerRepaint()
+        return layer
+
+    # --- streaming ---------------------------------------------------------------------------
+
+    def stream_requested(self, wanted: str) -> None:
+        """Add the combined layer, or, for analysis, each selected image as its own layer."""
+        if self._current() is None:
+            self.plugin._fail("Sign in first: streaming checks your imagery access.")
+            return
+        if wanted in rules.MOSAIC_ASSETS:
+            self.add_mosaic(wanted)
+            return
+        layer = footprints_layer()
+        selected = []
+        if layer is not None:
+            selected = [
+                record
+                for record in (_record_from_feature(f) for f in layer.selectedFeatures())
+                if record is not None
+            ]
+        if len(selected) > SELECTION_LIMIT:
+            self.plugin._fail(
+                f"{len(selected)} footprints are selected. Select at most {SELECTION_LIMIT}: "
+                "each one becomes a layer."
+            )
+            return
+        if selected:
+            self.stream(selected, wanted)
+            return
+        bbox = self._canvas_bbox()
+        if bbox is None:
+            # Typically an empty project: the map shows nothing yet, so "what is in view"
+            # has no answer. The footprints are the way in -- show them and say so.
+            self.plugin._message(
+                "The map has no view to search yet. Showing the imagery footprints: zoom "
+                "to one, or select some, and click Stream imagery again.",
+                Qgis.MessageLevel.Info,
+            )
+            if footprints_layer() is None:
+                self.show_footprints(quiet=True)
+            return
+        self.stream(None, wanted, bbox=bbox)
+
+    def _canvas_bbox(self) -> tuple[float, float, float, float] | None:
+        try:
+            canvas = self.plugin.iface.mapCanvas()
+            extent = canvas.extent()
+            if extent.isNull() or extent.isEmpty():
+                log("Stream imagery: the map canvas has an empty extent.")
+                return None
+            transform = QgsCoordinateTransform(
+                canvas.mapSettings().destinationCrs(),
+                QgsCoordinateReferenceSystem("EPSG:4326"),
+                QgsProject.instance(),
+            )
+            box = transform.transformBoundingBox(extent)
+        except Exception as exc:  # noqa: BLE001 - the caller falls back to the footprints
+            log_warning(f"Stream imagery: could not express the map view in WGS84: {exc}")
+            return None
+        west, south = max(-180.0, box.xMinimum()), max(-90.0, box.yMinimum())
+        east, north = min(180.0, box.xMaximum()), min(90.0, box.yMaximum())
+        if not (west < east and south < north):
+            return None
+        return west, south, east, north
+
+    def stream(
+        self,
+        records: list[CaptureRecord] | None,
+        wanted: str,
+        *,
+        bbox: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        identity = self._current()
+        if identity is None:
+            self.plugin._fail("Sign in first: streaming checks your imagery access.")
+            return
+        proxy = self.ensure_started()
+        service = self._service
+        # Only layers that work count as present: a broken one is repaired, not duplicated.
+        present = {ref for layer, ref in streamed_layers() if _usable(layer)}
+
+        def work(feedback):
+            found = records
+            extra = 0
+            if found is None:
+                document = client.fetch_imagery_catalog(
+                    identity.base_url,
+                    identity.catalog_path,
+                    identity.authcfg,
+                    feedback,
+                    bbox=bbox,
+                    limit=STREAM_LIMIT,
+                )
+                found, _next, total = rules.parse_catalog(document)
+                extra = max(0, (total or 0) - len(found))
+            results = []
+            for record in found:
+                if feedback.isCanceled():
+                    break
+                asset = rules.choose_asset(record.assets, wanted)
+                if asset is None:
+                    results.append((record, None, None, "it has no streamable image"))
+                    continue
+                ref = AssetRef(record.capture_id, asset)
+                if ref in present:
+                    results.append((record, ref, None, "it is already in the project"))
+                    continue
+                try:
+                    service.prepare(ref)
+                    found_probe = probe(rules.layer_source(proxy.port, proxy.token, ref))
+                except NotSignedInError:
+                    # Raised whole, so the read-task wrapper renews the sign-in and retries.
+                    raise
+                except StreamError as exc:
+                    results.append((record, ref, None, str(exc)))
+                    continue
+                results.append((record, ref, found_probe, ""))
+            return results, extra
+
+        def done(result):
+            results, extra = result
+            self._add_streamed(proxy, results, wanted, extra)
+
+        self.plugin._run_read_task("Stream imagery", work, done)
+
+    def _add_streamed(self, proxy, results, wanted: str, extra: int) -> None:
+        project = QgsProject.instance()
+        broken = {ref: layer for layer, ref in streamed_layers(project) if not _usable(layer)}
+        added, repaired, problems, limited = [], [], [], []
+        for record, ref, found_probe, problem in results:
+            name = record.title or record.stac_id
+            if problem or found_probe is None:
+                problems.append(f"{name}: {problem}")
+                continue
+            source = rules.layer_source(proxy.port, proxy.token, ref)
+            existing = broken.get(ref)
+            if existing is not None:
+                style = self._styles.get(existing.id()) or _style_of(existing)
+                if _repoint(existing, source, style):
+                    self._styles.pop(existing.id(), None)
+                    repaired.append(existing.name())
+                else:
+                    problems.append(f"{name}: QGIS could not reopen it")
+                continue
+            layer = QgsRasterLayer(source, rules.layer_name(record, ref.asset), "gdal")
+            if not layer.isValid():
+                problems.append(f"{name}: QGIS could not open it")
+                continue
+            if record.stac_id:
+                layer.setCustomProperty(ASSET_KEY_PROPERTY, f"{record.stac_id}:{ref.asset}")
+            if record.acquired:
+                # Read back by cvi_valid_from(): a label traced over this layer defaults to
+                # the instant the scene was captured.
+                layer.setCustomProperty(CAPTURED_AT_PROPERTY, record.acquired)
+            limit = (
+                rules.zoom_out_limit(
+                    found_probe.pixel_size_m,
+                    found_probe.width,
+                    found_probe.height,
+                    found_probe.overviews,
+                )
+                if found_probe.pixel_size_m
+                else None
+            )
+            if limit is not None:
+                layer.setScaleBasedVisibility(True)
+                layer.setMinimumScale(limit)
+                limited.append(f"{layer.name()} (from 1:{limit:,.0f})")
+            group = _imagery_group(project)
+            project.addMapLayer(layer, False)
+            group.insertLayer(_first_raster_index(group), layer)
+            added.append(layer.name())
+            if ref.asset != wanted:
+                problems.append(
+                    f"{name}: no {rules.ASSET_LABELS.get(wanted, wanted)} image, so "
+                    f"{rules.ASSET_LABELS.get(ref.asset, ref.asset)} was added"
+                )
+        self.refresh_cache_label()
+        if not results:
+            self.plugin._message(
+                "No imagery covers this view. Zoom out, or show the footprints.",
+                Qgis.MessageLevel.Warning,
+            )
+            return
+        parts = []
+        if added:
+            parts.append(
+                f"Streaming {len(added)} image(s). Only the parts you view are downloaded, "
+                "at the detail your zoom needs."
+            )
+        if repaired:
+            parts.append("Reconnected: " + "; ".join(repaired) + ".")
+        if limited:
+            parts.append(
+                "Drawn only when zoomed in, because their pyramids are shallow: "
+                + "; ".join(limited)
+                + "."
+            )
+        if extra:
+            parts.append(
+                f"{extra} more image(s) cover this view; show the footprints and select them."
+            )
+        if problems:
+            parts.append("Not added: " + "; ".join(problems) + ".")
+        succeeded = added or repaired
+        level = (
+            Qgis.MessageLevel.Success if succeeded and not problems else Qgis.MessageLevel.Warning
+        )
+        self.plugin._message(" ".join(parts), level, escape=True)
+
+    # --- the combined layer ------------------------------------------------------------------
+
+    def add_mosaic(self, asset: str) -> None:
+        """Add the one layer that draws every image, or show it if it is already there."""
+        try:
+            self.ensure_started()
+        except StreamError as exc:
+            self.plugin._fail(str(exc))
+            return
+        existing = next((layer for layer in mosaic_layers() if _mosaic_asset(layer) == asset), None)
+        if existing is not None:
+            node = QgsProject.instance().layerTreeRoot().findLayer(existing.id())
+            if node is not None:
+                node.setItemVisibilityChecked(True)
+            if self._records is None:
+                self._load_catalog()
+            self._announce_mosaic(existing, added=False)
+            return
+        if footprints_layer() is None:
+            # Footprints first: they show where the imagery is, and in an empty project
+            # they are what the map zooms to, rather than the whole world.
+            self._load_catalog(lambda: self._add_mosaic_layer(asset), footprints=True)
+        else:
+            self._add_mosaic_layer(asset)
+            if self._records is None:
+                self._load_catalog()
+
+    def _add_mosaic_layer(self, asset: str) -> None:
+        if any(_mosaic_asset(layer) == asset for layer in mosaic_layers()):
+            return
+        proxy = self.ensure_started()
+        name = MOSAIC_NAMES.get(asset, f"CVI imagery · {rules.ASSET_LABELS.get(asset, asset)}")
+        layer = QgsRasterLayer(self._mosaic_source(proxy, asset), name, "wms")
+        if not layer.isValid():
+            self.plugin._fail("QGIS could not create the imagery layer.")
+            return
+        layer.setCustomProperty(rules.MOSAIC_PROPERTY, asset)
+        # Zoomed out past the first imagery zoom, the footprints say where imagery is and
+        # nothing is downloaded.
+        layer.setScaleBasedVisibility(True)
+        layer.setMinimumScale(rules.zoom_scale(rules.MOSAIC_MIN_ZOOM) * 1.2)
+        project = QgsProject.instance()
+        group = _imagery_group(project)
+        project.addMapLayer(layer, False)
+        group.insertLayer(_first_raster_index(group), layer)
+        self._announce_mosaic(layer, added=True)
+
+    def _announce_mosaic(self, layer, *, added: bool) -> None:
+        scale = rules.zoom_scale(rules.MOSAIC_MIN_ZOOM) * 1.2
+        first = f"Added {layer.name()!r}" if added else f"{layer.name()!r} is on"
+        self.plugin._message(
+            f"{first}: every image you can access, drawn when zoomed in past "
+            f"1:{scale:,.0f}, finer images on top. Only the tiles in view are downloaded. "
+            "Select footprints and use Hide selected images to leave some out.",
+            Qgis.MessageLevel.Success,
+            escape=True,
+        )
+
+    def _mosaic_source(self, proxy: ImageryProxy, asset: str) -> str:
+        uri = QgsDataSourceUri()
+        uri.setParam("type", "xyz")
+        uri.setParam("url", rules.mosaic_url(proxy.port, proxy.token, asset, self._generation))
+        uri.setParam("zmin", str(rules.MOSAIC_MIN_ZOOM))
+        uri.setParam("zmax", str(rules.MOSAIC_MAX_ZOOM))
+        return bytes(uri.encodedUri()).decode("utf-8")
+
+    def _refresh_mosaic_layers(self) -> None:
+        """Point the combined layers at this session's proxy and the current generation."""
+        layers = mosaic_layers()
+        if not layers or self.closed:
+            return
+        try:
+            proxy = self.ensure_started()
+        except StreamError:
+            return
+        for layer in layers:
+            source = self._mosaic_source(proxy, _mosaic_asset(layer))
+            if layer.source() != source:
+                layer.setDataSource(source, layer.name(), "wms", QgsDataProvider.ProviderOptions())
+            layer.triggerRepaint()
+
+    def _bump_mosaic(self) -> None:
+        """What the combined layer shows changed: drop its tiles and draw it again."""
+        self._generation += 1
+        self._tiles.clear()
+        self._refresh_mosaic_layers()
+
+    def _rebuild_index(self) -> None:
+        self._index = rules.MosaicIndex(
+            self._records or (), frozenset(self._hidden | self._refused)
+        )
+        self._update_footprint_shown()
+
+    def _render_tile(self, tile: TileRef) -> bytes:
+        """One tile of the combined layer. Proxy thread."""
+        service, proxy = self._service, self._proxy
+        if service is None or proxy is None:
+            raise ClosedError("Imagery streaming has stopped.")
+        service.check_open()
+        if tile.asset not in rules.MOSAIC_ASSETS or tile.z < rules.MOSAIC_MIN_ZOOM:
+            return imagerymosaic.empty_tile()
+        cached = self._tiles.get(tile)
+        if cached is not None:
+            return cached
+        index, generation = self._index, self._generation
+        records = index.covering(rules.tile_bounds_wgs84(tile.z, tile.x, tile.y), tile.asset)
+        body = None
+        if records:
+            sources = [
+                rules.layer_source(proxy.port, proxy.token, AssetRef(record.capture_id, tile.asset))
+                for record in records
+            ]
+            body = imagerymosaic.render(sources, rules.tile_bounds_3857(tile.z, tile.x, tile.y))
+        body = body or imagerymosaic.empty_tile()
+        if tile.generation == generation:
+            self._tiles.put(tile, body)
+        return body
+
+    # --- leaving images out -----------------------------------------------------------------
+
+    def hide_selected(self) -> None:
+        layer = footprints_layer()
+        records = (
+            [r for r in (_record_from_feature(f) for f in layer.selectedFeatures()) if r]
+            if layer is not None
+            else []
+        )
+        if not records:
+            self.plugin._fail("Select footprints in the Imagery footprints layer first.")
+            return
+        self._hidden.update(record.capture_id for record in records)
+        self._save_hidden()
+        self._rebuild_index()
+        self._bump_mosaic()
+        self.plugin._message(
+            f"Left {len(records)} image(s) out of the imagery layer; their outlines turn "
+            "grey. Show all images brings them back."
+        )
+
+    def show_all(self) -> None:
+        count = len(self._hidden)
+        self._hidden.clear()
+        self._save_hidden()
+        self._rebuild_index()
+        self._bump_mosaic()
+        self.plugin._message(f"The imagery layer draws every image again ({count} brought back).")
+
+    def _load_hidden(self) -> None:
+        try:
+            value, _found = QgsProject.instance().readEntry(_PROJECT_SCOPE, _HIDDEN_KEY, "")
+        except (TypeError, ValueError):
+            value = ""
+        text = value if isinstance(value, str) else ""
+        self._hidden = {part for part in text.split(",") if rules.valid_capture_id(part)}
+        self._rebuild_index()
+
+    def _save_hidden(self) -> None:
+        QgsProject.instance().writeEntry(
+            _PROJECT_SCOPE, _HIDDEN_KEY, ",".join(sorted(self._hidden))
+        )
+
+    def _update_footprint_shown(self) -> None:
+        layer = footprints_layer()
+        if layer is None:
+            return
+        field = layer.fields().indexOf("shown")
+        if field < 0:
+            return
+        left_out = self._hidden | self._refused
+        changes = {
+            feature.id(): {field: 0 if feature["capture_id"] in left_out else 1}
+            for feature in layer.getFeatures()
+        }
+        if changes:
+            layer.dataProvider().changeAttributeValues(changes)
+            layer.triggerRepaint()
+
+    # --- the date a label drawn over the combined layer gets ------------------------------------
+
+    def _view_centre(self) -> tuple[float, float] | None:
+        try:
+            canvas = self.plugin.iface.mapCanvas()
+            transform = QgsCoordinateTransform(
+                canvas.mapSettings().destinationCrs(),
+                QgsCoordinateReferenceSystem("EPSG:4326"),
+                QgsProject.instance(),
+            )
+            centre = transform.transform(canvas.center())
+        except Exception:  # noqa: BLE001 - no centre simply means no default from here
+            return None
+        return centre.x(), centre.y()
+
+    def _capture_in_view(self, layer) -> CaptureRef | None:
+        """The image the combined layer draws at the centre of the view, for valid time."""
+        asset = _mosaic_asset(layer)
+        centre = self._view_centre() if asset else None
+        if centre is None:
+            return None
+        record = self._index.at(centre[0], centre[1], asset)
+        if record is None:
+            return None
+        return CaptureRef(
+            layer_id=layer.id(),
+            layer_name=f"{layer.name()}: {record.title or record.stac_id}",
+            captured_at=_instant(record.acquired),
+            capture_id=f"{record.stac_id}:{asset}" if record.stac_id else None,
+            stac_id=record.stac_id or None,
+        )
+
+
+# --- layer tree and styling ----------------------------------------------------------------
+
+
+def _imagery_group(project: QgsProject):
+    """The plugin's imagery group: above any basemap, below the label layers."""
+    root = project.layerTreeRoot()
+    for group in root.findGroups(True):
+        if _flag(group, GROUP_PROPERTY):
+            return group
+    children = root.children()
+    index = len(children)
+    for position, node in enumerate(children):
+        if (
+            isinstance(node, QgsLayerTreeLayer)
+            and node.layer() is not None
+            and node.layer().type() == Qgis.LayerType.Raster
+        ):
+            index = position
+            break
+    group = root.insertGroup(index, GROUP_NAME)
+    group.setCustomProperty(GROUP_PROPERTY, True)
+    group.setExpanded(True)
+    return group
+
+
+def _first_raster_index(group) -> int:
+    """Below the footprints, above earlier images: the newest stream is on top."""
+    for position, node in enumerate(group.children()):
+        if not (
+            isinstance(node, QgsLayerTreeLayer)
+            and node.layer() is not None
+            and _flag(node.layer(), FOOTPRINTS_PROPERTY)
+        ):
+            return position
+    return len(group.children())
+
+
+def _style_footprints(layer: QgsVectorLayer) -> None:
+    """An outline at every scale, and a marker at the centre when zoomed far out."""
+    symbol = QgsFillSymbol.createSimple(
+        {
+            "color": "0,0,0,0",
+            "outline_color": "255,140,0,255",
+            "outline_width": "0.6",
+            "outline_width_unit": "MM",
+        }
+    )
+    # Left out of the combined layer: grey, so the map says what it is not drawing.
+    colour = QgsProperty.fromExpression(
+        "if(coalesce(\"shown\", 1) = 0, '150,150,150,255', '255,140,0,255')"
+    )
+    symbol.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.StrokeColor, colour)
+    marker = QgsMarkerSymbol.createSimple(
+        {
+            "name": "circle",
+            "color": "255,140,0,255",
+            "outline_color": "255,255,255,255",
+            "outline_width": "0.4",
+            "size": "3",
+            "size_unit": "MM",
+        }
+    )
+    marker.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.FillColor, colour)
+    centre = QgsCentroidFillSymbolLayer()
+    centre.setSubSymbol(marker)
+    centre.setPointOnSurface(True)
+    centre.setDataDefinedProperty(
+        QgsSymbolLayer.Property.LayerEnabled,
+        QgsProperty.fromExpression(f"@map_scale > {_MARKER_SCALE}"),
+    )
+    symbol.appendSymbolLayer(centre)
+    layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+    layer.setDisplayExpression('"title" || \' · \' || left("acquired_utc", 10)')
+    layer.setMapTipTemplate(
+        '<b>[% "title" %]</b><br>[% "acquired_utc" %]<br>'
+        '[% "supplier" %] [% "platform" %]<br>Images: [% "assets" %]'
+    )

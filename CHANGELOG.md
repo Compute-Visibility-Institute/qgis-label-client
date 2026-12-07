@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Added
+
+- **Imagery** in the panel streams the purchased imagery stored on the server as
+  ordinary QGIS raster layers, without downloading whole files. Only the parts in view
+  are read, at the detail the zoom needs, and kept in an on-disk cache capped at 1 GB
+  that drops the least recently viewed parts first.
+  - **Show imagery footprints** outlines every capture in the catalog, with a marker at
+    each centre when zoomed far out.
+  - **Add imagery layer** adds one layer, *CVI imagery · Visual* (or *· NIR*), that
+    draws every image you can access, tile by tile for the view, finer images on top.
+    **Hide selected images** leaves some out. Labels drawn over it default their
+    valid-from date to the image under the middle of the view.
+  - *Analysis (4-band)* opens selected images as separate layers with their raw bands.
+  - Only a signed-in account with imagery access can stream. Access is confirmed with
+    the server about hourly; a refusal deletes that image's cached parts, and signing out
+    or signing in as someone else empties the cache.
+  - Saved projects keep their streamed layers and open them from the cache without
+    waiting on the network. Layers closed by signing out, or that could not open with
+    the project, reopen with their styles when you sign in.
+
 ## [0.3.17] - 2026-11-29
 
 ### Fixed

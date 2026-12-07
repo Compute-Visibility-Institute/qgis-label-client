@@ -157,19 +157,53 @@ def fetch_signed_assets(
     feedback: QgsFeedback | None = None,
     capture_ids: list[str] | None = None,
     track: str = "",
+    asset: str = "",
+    ttl: int | None = None,
 ) -> tuple[list[SignedAsset], Any]:
     """Mint fresh signed imagery URLs.
 
     Returns ``(assets, earliest_expiry)``. Optionally scoped to specific captures, so a
-    project with one campus open does not mint URLs for the whole archive.
+    project with one campus open does not mint URLs for the whole archive, and to one
+    asset key, so streaming one image costs one signature rather than one per derivative.
+    The server reads ``asset`` as a single key, never a comma-separated list.
     """
     url = urls.join_path(base_url, signed_urls_path)
-    if capture_ids:
-        url = urls.with_query(url, {"capture_id": ",".join(capture_ids)})
+    url = urls.with_query(
+        url,
+        {
+            "capture_id": ",".join(capture_ids) if capture_ids else None,
+            "asset": asset or None,
+            "ttl": int(ttl) if ttl else None,
+        },
+    )
     # Imagery is shared between tracks -- the same 1.1 GB GeoTIFF serves both, because a
     # capture is a fact about the world and a track is a body of belief about it. Sent for
-    # the edge's audit line only.
-    return parse_signed_assets(request_json(url, authcfg=authcfg, feedback=feedback, track=track))
+    # the edge's audit line only. Never stored: the response body is a set of credentials.
+    return parse_signed_assets(
+        request_json(url, authcfg=authcfg, feedback=feedback, track=track, store=False)
+    )
+
+
+def fetch_imagery_catalog(
+    base_url: str,
+    catalog_path: str,
+    authcfg: str,
+    feedback: QgsFeedback | None = None,
+    *,
+    bbox: Sequence[float] | None = None,
+    offset: int = 0,
+    limit: int = 200,
+) -> Any:
+    """One page of the imagery catalog: footprints and metadata, never pixels or URLs.
+
+    ``bbox`` is west, south, east, north in WGS84. The response is a GeoJSON
+    FeatureCollection with ``next_offset`` naming the following page, newest first.
+    """
+    query: dict[str, Any] = {"offset": int(offset), "limit": int(limit)}
+    if bbox:
+        query["bbox"] = ",".join(f"{value:.7f}" for value in bbox)
+    url = urls.with_query(urls.join_path(base_url, catalog_path), query)
+    return request_json(url, authcfg=authcfg, feedback=feedback)
 
 
 def fetch_history(

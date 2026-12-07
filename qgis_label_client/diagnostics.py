@@ -29,6 +29,7 @@ from qgis.PyQt.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from . import __version__
 from .core.assets import redact
+from .core.imagerysource import scrub
 from .log import LOG_TAG
 
 COPY_LABEL = "Copy trace information"
@@ -55,8 +56,11 @@ def record_log(message: str, tag: str, level: Qgis.MessageLevel) -> None:
     name = {Qgis.MessageLevel.Warning: "WARNING", Qgis.MessageLevel.Critical: "ERROR"}.get(
         level, "INFO"
     )
+    # Other components' lines are not redacted at the source: QGIS's network stack and
+    # GDAL quote full URLs, which can carry a storage signature or the imagery proxy's
+    # session token.
     with _LOCK:
-        _LOG.append(f"{_now()} {name} [{tag or 'General'}] {message}")
+        _LOG.append(f"{_now()} {name} [{tag or 'General'}] {scrub(message)}")
 
 
 def record_request(method: str, url: str, status: int, request_id: str, error: str = "") -> None:

@@ -26,6 +26,7 @@ from .core.assets import (
     gcs_object_key,
     plan_rewrites,
 )
+from .core.imagerysource import parse_source
 from .log import log, log_url, log_warning
 
 
@@ -44,6 +45,10 @@ def collect_raster_layers(project: QgsProject | None = None) -> list[RasterLayer
         asset_key = layer.customProperty(ASSET_KEY_PROPERTY, "")
         asset_key = str(asset_key) if asset_key else None
         source = layer.source()
+        if parse_source(source) is not None:
+            # Streamed through the plugin's proxy (imagerystream), which renews its own
+            # access. Re-pointing it at a raw signed URL would bypass the cache and expire.
+            continue
         if not asset_key and gcs_object_key(source) is None:
             continue
         refs.append(

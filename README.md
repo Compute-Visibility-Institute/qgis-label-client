@@ -435,9 +435,65 @@ happens.
 
 ### Imagery
 
-The plugin does not add or refresh imagery layers. Existing raster layers in saved
-QGIS projects are left untouched. Use the web imagery catalogue or manage local
-rasters directly in QGIS.
+The **Imagery** section of the panel streams the purchased imagery stored on the server
+into QGIS as ordinary raster layers, without downloading whole files.
+
+- **Show imagery footprints** adds an *Imagery footprints* layer to a *CVI imagery*
+  group: the outline of every capture in the catalog, with a marker at each centre when
+  zoomed out past 1:250,000 so small scenes stay findable from afar. Hover for the title,
+  date, supplier and available renderings. The layer is refreshed from the server when a
+  project containing it is opened.
+- **Add imagery layer** with *Visual (RGB)* or *NIR false colour* adds one layer,
+  *CVI imagery · Visual* (or *· NIR*), that draws every image you can access. It is
+  fetched tile by tile for the view, from about 1:550,000 inwards (as in the web
+  viewer); finer images draw on top, and newer ones win ties. A label drawn over it
+  defaults its valid-from date to the image under the middle of the view.
+- **Hide selected images** leaves the selected footprints' images out of that layer (their
+  outlines turn grey); **Show all images** brings them back. The choice is saved in the
+  project.
+- **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
+  none selected, the newest images in view (up to six) -- as separate layers with their raw
+  bands, for band combinations and stretches. Labels drawn over one default their
+  valid-from date to its acquisition time.
+- **Clear imagery cache** empties the cache described below.
+
+How it works. The plugin runs a small server on `127.0.0.1`. A separate image layer is a
+GDAL layer reading a Cloud-Optimized GeoTIFF from it over HTTP range requests; the
+combined layer is an XYZ tile layer whose tiles that server draws with GDAL from the same
+images, in memory, never on disk. GDAL reads the file
+header, then only the tiles of the pyramid level that matches the zoom, and only those in
+view. The plugin serves those ranges from an on-disk cache of 256 KB chunks under the QGIS
+profile (`cvi-label-client/imagery-cache`), and fetches missing chunks from storage with
+short-lived signed URLs. The cache is capped at 1 GB (`imagery_cache_mb` in the plugin
+settings) and evicts the least recently viewed chunks first. An image whose pyramid is too
+shallow to read cheaply from far away only draws when zoomed in, and the message bar says
+from which scale.
+
+Access. Imagery is served only to a signed-in account the API grants `imagery:read`. Each
+confirmation is an API call that checks that access and returns a short-lived signed URL;
+signed URLs live only in memory and are kept out of logs and copied traces.
+
+- An image never opened on this computer is confirmed before any of it is shown.
+- An image already in the cache is shown for the hour after its last confirmation, and
+  re-confirmed in the background, so a saved project opens from the cache without
+  waiting on the network. Past that hour it is shown only until the background
+  confirmation answers. If the API refuses, the image's cached parts are deleted at once.
+- The cache belongs to the account that filled it: signing in as someone else empties it.
+- **Sign out** deletes the whole cache and stops streamed layers drawing (they show as
+  unavailable). Signing in again reopens them with their styles, including layers that
+  could not open when the project was loaded.
+- When a project opens, all its streamed images are confirmed at once. An image that is
+  not cached yet still has to be fetched before QGIS can show its layer, so the first
+  open on a new computer waits about one round trip to the server.
+- Signed URLs are never written to QGIS's download cache, and the plugin never asks for
+  the QGIS master password on its own while streaming.
+- A failed confirmation is remembered briefly instead of being retried for every tile.
+- If an image is replaced on the server, its layer is reopened rather than mixing the old
+  and new versions.
+
+The local server answers only requests carrying a random per-session token, and saved
+projects store a portable source without the port or token. Stream imagery adds at most
+20 selected footprints at once.
 
 ---
 
@@ -757,6 +813,10 @@ qgis_label_client/
 ├── core/            pure Python, imports no QGIS at all  <- the tested half
 │   ├── asof.py          valid-time instants, both mechanisms
 │   ├── assets.py        signed URLs: parsing, redaction, layer matching
+│   ├── chunkcache.py    the on-disk LRU of streamed imagery chunks
+│   ├── imageryproxy.py  the loopback HTTP server GDAL streams imagery from
+│   ├── imagerysource.py streamed layer sources, catalog records, zoom limits
+│   ├── streaming.py     byte ranges from the cache and signed URLs
 │   ├── collections.py   /collections parsing
 │   ├── coverage.py      survey-coverage classification
 │   ├── fields.py        names of the stable core columns
@@ -781,6 +841,7 @@ qgis_label_client/
 ├── client.py        the backend calls (worker-thread safe)
 ├── layers.py        OAPIF layer creation and registry-driven configuration
 ├── imagery.py       raster source re-pointing
+├── imagerystream.py streamed imagery: proxy lifecycle, footprints, streamed layers
 ├── qa.py            coverage check
 ├── publish.py       local-layer reading, reprojection and the publish task
 ├── publishdialog.py the preview, and the results summary
@@ -828,7 +889,8 @@ reason — to make the five-reload teardown test runnable in CI — and are deli
 QGIS emulator. Run the suite inside the QGIS Python environment and the stubs stand aside,
 so the same tests exercise the real API.
 
-There are **no imagery fixtures and there never will be**, and no test touches the network.
+There are **no imagery fixtures and there never will be**, and no test touches the network:
+the imagery stream tests use bytes in memory and drive the HTTP handler over a socket pair.
 
 ---
 

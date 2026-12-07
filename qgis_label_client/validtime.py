@@ -28,7 +28,9 @@ Everything it reads was stamped onto the raster layers during the signed-URL ref
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import Any
 
 from qgis.core import (
     Qgis,
@@ -41,6 +43,7 @@ from qgis.core import (
 
 from .core.assets import ASSET_KEY_PROPERTY, CAPTURED_AT_PROPERTY
 from .core.fields import DEFAULT_FIELDS, CoreFields
+from .core.imagerysource import MOSAIC_PROPERTY
 from .core.validtime import (
     CaptureRef,
     Memory,
@@ -59,6 +62,16 @@ MEMORY_KEY = "cvi-label-client/valid_time_memory"
 
 #: The expression a new feature's ``valid_from`` defaults to.
 DEFAULT_EXPRESSION = "cvi_valid_from()"
+
+#: Says which capture the combined imagery layer draws under the view. One layer shows
+#: many images, each with its own date, so the layer cannot carry one; the imagery stream
+#: installs this on load and clears it on unload.
+_mosaic_resolver: Callable[[Any], CaptureRef | None] | None = None
+
+
+def set_mosaic_resolver(resolver: Callable[[Any], CaptureRef | None] | None) -> None:
+    global _mosaic_resolver
+    _mosaic_resolver = resolver
 
 
 def current_stack(project: QgsProject | None = None) -> RasterStack:
@@ -89,6 +102,13 @@ def current_stack(project: QgsProject | None = None) -> RasterStack:
         if layer is None or layer.type() != Qgis.LayerType.Raster:
             continue
         if not visible.get(layer.id(), False):
+            continue
+        if layer.customProperty(MOSAIC_PROPERTY, ""):
+            # The combined layer: the date is that of the image drawn under the view.
+            resolver = _mosaic_resolver
+            found = resolver(layer) if resolver is not None else None
+            if found is not None:
+                refs.append(found)
             continue
         refs.append(
             CaptureRef(
