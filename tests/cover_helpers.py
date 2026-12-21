@@ -27,7 +27,7 @@ def rectangle(box) -> list[list[float]]:
     return [[west, south], [east, south], [east, north], [west, north], [west, south]]
 
 
-def capture(
+def feature(
     number: int,
     when: str,
     box=None,
@@ -36,15 +36,16 @@ def capture(
     outline: bool = True,
     gsd: float | None = 0.5,
     assets=("visual", "nir"),
-) -> rules.CaptureRecord:
-    """A catalog entry: ``box`` (west, south, east, north) or a GeoJSON ``geometry``.
+) -> dict:
+    """A catalog entry as the API sends it: ``box`` (west, south, east, north) or a
+    GeoJSON ``geometry``.
 
     ``outline`` is what the platform marks: ``True`` for a pixel outline, ``False`` for a
     lone GeoTIFF's georeferenced box.
     """
     if geometry is None:
         geometry = {"type": "Polygon", "coordinates": [rectangle(box)]}
-    feature = {
+    return {
         "geometry": geometry,
         "properties": {
             "capture_id": capture_id(number),
@@ -54,7 +55,13 @@ def capture(
             "assets": {asset: {"href": f"gs://bucket/{asset}.tif"} for asset in assets},
         },
     }
-    (record,), _next, _total = rules.parse_catalog({"features": [feature]})
+
+
+def capture(number: int, when: str, box=None, **kwargs) -> rules.CaptureRecord:
+    """:func:`feature`, as the plugin reads it."""
+    (record,), _next, _total = rules.parse_catalog(
+        {"features": [feature(number, when, box, **kwargs)]}
+    )
     return record
 
 

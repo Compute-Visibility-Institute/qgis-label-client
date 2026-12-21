@@ -208,10 +208,11 @@ class LabelClientDock(QDockWidget):
     imageryStreamRequested = pyqtSignal(str)
     imageryCacheClearRequested = pyqtSignal()
     #: Leave the selected footprints' images out of the combined layer, draw them even
-    #: under newer images, or draw every image.
+    #: under newer images, draw every image, or forget all of those choices.
     imageryHideSelectedRequested = pyqtSignal()
     imageryShowSelectedRequested = pyqtSignal()
     imageryShowAllRequested = pyqtSignal()
+    imageryResetChoicesRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(f"CVI Label Client — v{__version__}", parent)
@@ -522,12 +523,22 @@ class LabelClientDock(QDockWidget):
         self.imagery_show_selected_button.clicked.connect(self.imageryShowSelectedRequested)
         visibility.addWidget(self.imagery_show_selected_button)
         layout.addLayout(visibility)
+        everything = QHBoxLayout()
         self.imagery_show_all_button = QPushButton("Show all images", group)
         self.imagery_show_all_button.setToolTip(
-            "Draw every image, those wholly under newer images too."
+            "Draw every image, those wholly under newer images too, which then download "
+            "as you view them."
         )
         self.imagery_show_all_button.clicked.connect(self.imageryShowAllRequested)
-        layout.addWidget(self.imagery_show_all_button)
+        everything.addWidget(self.imagery_show_all_button)
+        self.imagery_reset_button = QPushButton("Reset image choices", group)
+        self.imagery_reset_button.setToolTip(
+            "Forget which images were hidden or shown here: every image is drawn again, "
+            "except one wholly under newer images, which is not downloaded."
+        )
+        self.imagery_reset_button.clicked.connect(self.imageryResetChoicesRequested)
+        everything.addWidget(self.imagery_reset_button)
+        layout.addLayout(everything)
 
         self.imagery_cache_label = QLabel("", group)
         self.imagery_cache_label.setWordWrap(True)
@@ -805,6 +816,7 @@ class LabelClientDock(QDockWidget):
             self.imagery_hide_button,
             self.imagery_show_selected_button,
             self.imagery_show_all_button,
+            self.imagery_reset_button,
         ):
             widget.setEnabled(available)
         self.imagery_clear_button.setEnabled(not self._busy)

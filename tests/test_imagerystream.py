@@ -9,7 +9,7 @@ import zipfile
 from types import SimpleNamespace
 
 import pytest
-from cover_helpers import NEW, OLD, boxes_cover, capture, tile_at
+from cover_helpers import NEW, OLD, boxes_cover, capture, feature, tile_at
 
 from qgis_label_client import imagerystream
 from qgis_label_client.core import imagerysource as rules
@@ -279,6 +279,81 @@ def test_a_choice_survives_a_new_catalog_and_a_reopened_project(combined):
     again._records = (COVERED,)
     again._rebuild_index()
     assert COVERED.capture_id in again._index.hidden
+
+
+def test_resetting_the_choices_goes_back_to_what_the_layer_draws_by_itself(combined):
+    streaming = combined.streaming
+    streaming.show_all()
+    assert COVERED.capture_id in streaming._index.chosen and not streaming._covered
+    assert "Reset image choices" in combined.messages[-1]
+    streaming.reset_choices()
+    assert streaming._hidden == set() and streaming._shown == set()
+    assert streaming._index.chosen == frozenset()
+    assert streaming._covered == {COVERED.capture_id}
+    assert "2 choice(s)" in combined.messages[-1]
+    assert "1 image(s) wholly under newer images" in combined.messages[-1]
+    _draw_tiles(streaming)
+    assert COVERED.capture_id not in combined.read
+    # Saved, so the project opens the same way.
+    scope = imagerystream._PROJECT_SCOPE
+    assert combined.project.entries[(scope, imagerystream._SHOWN_KEY)] == ""
+    assert combined.project.entries[(scope, imagerystream._HIDDEN_KEY)] == ""
+    # A hidden image comes back too.
+    streaming.hide_images([COVER.capture_id])
+    streaming.reset_choices()
+    assert COVER.capture_id not in streaming._index.hidden
+
+
+def test_another_projects_choices_are_not_drawn_from_tiles_kept_for_the_last(combined):
+    streaming = combined.streaming
+    z, x, y = tile_at(-29.95, 10.05)
+    before = rules.TileRef("visual", streaming._generation, z, x, y)
+    streaming._render_tile(before)
+    assert combined.read == [COVER.capture_id]
+    assert streaming._tiles.get(before) is not None
+    # Another project is opened, in which somebody left the newer image out.
+    scope = imagerystream._PROJECT_SCOPE
+    combined.project.entries[(scope, imagerystream._HIDDEN_KEY)] = COVER.capture_id
+    streaming.on_project_read()
+    assert streaming._generation > before.generation
+    assert streaming._tiles.get(before) is None
+    combined.read.clear()
+    streaming._render_tile(rules.TileRef("visual", streaming._generation, z, x, y))
+    assert combined.read == [COVERED.capture_id]
+
+
+def test_an_image_listed_on_two_pages_of_the_catalog_is_kept_once(combined, monkeypatch):
+    """Pages count from the newest: an image added between two requests repeats one."""
+    streaming = combined.streaming
+    streaming._identity = imagerystream._Identity(
+        base_url="https://api.example",
+        authcfg="cfg",
+        account="somebody@example.org",
+        signed_urls_path="/v1/signed-urls",
+        catalog_path="/v1/imagery/catalog",
+    )
+    newer = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
+    older = feature(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False)
+    pages = {
+        0: {"features": [newer], "next_offset": 1, "numberMatched": 2},
+        1: {"features": [newer, older], "next_offset": None, "numberMatched": 3},
+    }
+    asked: list[int] = []
+
+    def fetch(_base_url, _path, _authcfg, _feedback, *, offset, limit):
+        asked.append(offset)
+        return pages[offset]
+
+    monkeypatch.setattr(imagerystream.client, "fetch_imagery_catalog", fetch)
+    feedback = SimpleNamespace(isCanceled=lambda: False)
+    combined.plugin._run_read_task = lambda _name, work, done: done(work(feedback))
+    streaming._records = None
+    streaming._load_catalog()
+    assert asked == [0, 1]
+    assert streaming._records == (COVER, COVERED)
+    # The newer image is drawn, not taken to be under its own second listing.
+    assert COVER.capture_id not in streaming._index.hidden
+    assert streaming._covered == {COVERED.capture_id}
 
 
 def test_images_streamed_together_are_stacked_newest_on_top(combined, monkeypatch):

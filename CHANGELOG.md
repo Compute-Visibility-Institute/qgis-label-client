@@ -13,13 +13,21 @@ most recent entries into `metadata.txt` at release time.
   taken at the same instant the finer is on top, then the capture id decides. *Analysis
   (4-band)* layers added together are stacked the same way, the newest on top.
 - **Imagery: an image wholly under newer images starts off** in the combined layer, and
-  nothing of it is downloaded; its outline is grey. Only an image the platform marks as
-  having a pixel outline (`cvi:footprint_is_valid_pixel_outline`) covers; a lone
+  nothing of it is downloaded; its outline is grey. Only a geometry the platform
+  records as a pixel outline covers (a `cvi:footprint` record from a Maxar
+  `PIXEL_SHAPE`, not marked `cvi:footprint_is_valid_pixel_outline: false`); a lone
   GeoTIFF's box never does. A gap of up to 0.25 m between covering outlines counts as
   rounding. Where one image's outline holds a whole tile, the images under it are not
   read for that tile either. The same rule as the web viewer.
 - **Show selected images** draws the selected footprints' images, even under newer
-  images; **Show all images** now includes those too. Choices are saved in the project.
+  images; **Show all images** now includes those too. Choices are saved in the project,
+  and the new **Reset image choices** forgets them all.
+
+### Fixed
+
+- **Imagery: another project's hidden images.** Opening a project in the same session
+  no longer shows imagery tiles drawn for the project open before it, with that
+  project's images hidden or shown.
 
 ## [0.4.0] - 2026-12-07
 

@@ -13,6 +13,8 @@ Elsewhere they are skipped. The same cases on rectangles, without GEOS, are in
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import qgis.core
 from cover_helpers import MID, NEW, OLD, capture, rectangle
@@ -125,11 +127,28 @@ def test_a_hole_in_the_cover_is_a_gap():
     assert not covered(capture(1, OLD, AREA), holed)
 
 
-def test_a_broken_outline_never_counts_as_covering():
-    """GEOS fails on a self-crossing ring, and a failed difference reads as empty."""
+def test_a_self_crossing_outline_is_mended_and_covers_only_what_it_holds():
+    """A bow-tie is mended into its two triangles, which meet at a point in the middle."""
     bowtie = [[-30.05, -0.05], [-29.85, 0.15], [-29.85, -0.05], [-30.05, 0.15], [-30.05, -0.05]]
     broken = capture(2, NEW, geometry={"type": "Polygon", "coordinates": [bowtie]})
+    # Across the middle, above and below where the triangles meet, nothing covers.
     assert not covered(capture(1, OLD, AREA), broken)
+    # Wholly inside the western triangle.
+    assert covered(capture(3, OLD, (-30.04, 0.02, -30.01, 0.08)), broken)
+
+
+def test_a_failed_geos_answer_never_counts_as_covered(monkeypatch):
+    """GEOS answers a failure with a null geometry, and a null geometry reads as empty."""
+    image = capture(1, OLD, AREA)
+    cover = capture(2, NEW, (-30.05, -0.05, -29.85, 0.15))
+    assert covered(image, cover)
+    # A cover whose outline cannot be read at all.
+    assert not covered(image, replace(cover, footprint_wkt="MULTIPOLYGON (((-30.05"))
+    # A difference that fails.
+    geometry = qgis.core.QgsGeometry
+    assert geometry().isNull() and geometry().isEmpty()
+    monkeypatch.setattr(geometry, "difference", lambda _self, _other: geometry())
+    assert not covered(image, cover)
 
 
 def test_answers_are_kept_per_image_and_covers():

@@ -452,23 +452,28 @@ into QGIS as ordinary raster layers, without downloading whole files.
 - **An image wholly under newer images starts off**, and nothing of it is downloaded:
   its outline is grey, like an image you left out. The rule is the web viewer's
   (labeling-platform#104):
-  - only a *pixel outline* covers. The platform marks one in the capture's STAC
-    properties, `cvi:footprint_is_valid_pixel_outline: true` (or, on older captures,
-    a `cvi:footprint` record from reading a Maxar `PIXEL_SHAPE`). An image known only by
-    its georeferenced box -- a lone GeoTIFF, whose corners may be empty -- never covers,
-    though it can be covered. A server that does not say is read as boxes, so nothing
-    starts off;
+  - only a *pixel outline* covers. The capture's STAC properties say which geometry is
+    one: a `cvi:footprint` record, which ingest writes on reading a Maxar delivery's
+    `PIXEL_SHAPE`, unless `cvi:footprint_is_valid_pixel_outline` is `false` beside it.
+    (That flag set to `true` would count by itself; today the platform only ever writes
+    `false`.) An image known only by its georeferenced box -- a lone GeoTIFF, marked
+    `false`, whose corners may be empty -- never covers, though it can be covered. A
+    server that says neither is read as boxes, so nothing starts off;
   - only images that are drawn cover: on, with that rendering, and not refused. Turning
     off the image that covered another brings that one back;
   - a gap of up to 0.25 m between covering outlines counts as rounding.
 
   Where one image's outline holds a whole tile, the images under it are not read for
-  that tile either, unless that image cannot be drawn.
+  that tile either, unless that image cannot be opened or read. The tile has to lie
+  2 m inside the outline, and further inside a large one: a stored outline has only the
+  image's corners, and a long edge drawn straight between them in degrees lies off the
+  pixels' own edge (about 4 m at the middle of 15 km east-west at 41°N).
 - **Hide selected images** leaves the selected footprints' images out of that layer (their
   outlines turn grey). **Show selected images** draws them, even one under newer images,
   which is then downloaded as you view it, as before. **Show all images** draws every
   image, those under newer images too. These choices are saved in the project and kept
-  when the catalog is read again.
+  when the catalog is read again. **Reset image choices** forgets them all: every image
+  is drawn again, except one wholly under newer images.
 - **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
   none selected, the newest images in view (up to six) -- as separate layers with their raw
   bands, for band combinations and stretches, the newest on top. Labels drawn over one

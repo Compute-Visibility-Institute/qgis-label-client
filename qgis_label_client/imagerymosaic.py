@@ -93,8 +93,9 @@ def render(
     """The tile at ``bounds`` (EPSG:3857) drawn from ``sources``, bottom first.
 
     ``sources[cover]`` hides the sources at the indices in ``hidden`` everywhere in this
-    tile, so those are never opened -- unless ``sources[cover]`` itself cannot be drawn;
-    then the tile is drawn again from every source, as if nothing hid them.
+    tile, so those are never opened -- unless ``sources[cover]`` itself cannot be drawn,
+    because it does not open or a read of it fails; then the tile is drawn again from
+    every source, as if nothing hid them.
 
     Returns ``None`` when no source drew anything there. A source that cannot be opened
     -- refused, gone, not signed in -- is skipped: one missing image must not blank its
@@ -141,7 +142,9 @@ def _draw(
             dataset = None
         if dataset is not None:
             try:
-                warped = gdal.Warp(canvas, dataset, options=options) is not None
+                # Into a dataset, Warp answers 1 or 0; a failed read is 0, not None,
+                # unless GDAL's exceptions are on, when it raises instead.
+                warped = bool(gdal.Warp(canvas, dataset, options=options))
             except RuntimeError:
                 warped = False
             finally:

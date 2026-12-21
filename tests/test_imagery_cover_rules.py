@@ -7,6 +7,8 @@ these tests are about who may cover whom, in which order, and what somebody chos
 
 from __future__ import annotations
 
+import math
+
 import pytest
 from cover_helpers import MID, NEW, OLD, boxes_cover, capture
 
@@ -110,6 +112,18 @@ def test_a_cover_that_cannot_be_drawn_covers_nothing():
     assert resolve([analysis, refused])[analysis.capture_id].covered is False
 
 
+def test_an_image_listed_twice_is_not_under_itself():
+    """A catalog read while an image is being added can list one on two pages."""
+    image = capture(1, NEW, AREA)
+    asked = Asked()
+    states = resolve([image, image], covered=asked)
+    assert states[image.capture_id] == rules.StackState(shown=True, covered=False)
+    assert asked.questions == []
+    # And it still covers what is under it.
+    old = capture(2, OLD, AREA)
+    assert not resolve([image, old, image])[old.capture_id].shown
+
+
 def test_an_image_that_starts_off_is_in_no_tile():
     old = capture(1, OLD, AREA)
     new = capture(2, NEW, AROUND)
@@ -143,6 +157,46 @@ def test_a_tile_within_a_couple_of_metres_of_the_outline_edge_reads_everything()
     assert rules.MosaicIndex((old, new)).tile(TILE, "visual").hidden == frozenset()
     roomy = capture(3, NEW, (-30.0, 9.95, TILE[2] + 3 * metre, 10.1))
     assert rules.MosaicIndex((old, roomy)).tile(TILE, "visual").hidden == frozenset({0})
+
+
+#: Degrees of longitude in a metre at 41 N, where the wide images below are.
+_EAST_METRE = 1.0 / (111_320 * math.cos(math.radians(41.0)))
+
+
+def test_a_long_edge_stored_straight_in_degrees_drifts_from_the_pixels_edge():
+    """Measured against UTM 49N at 41 N: 3.84 m at the middle of 15 km, 0.15 m of 3 km."""
+    wide = capture(1, NEW, (112.0, 41.0, 112.0 + 15_000 * _EAST_METRE, 41.05))
+    assert wide.drift == pytest.approx(3.84, abs=0.05)
+    small = capture(2, NEW, (112.0, 41.0, 112.0 + 3_000 * _EAST_METRE, 41.05))
+    assert small.drift == pytest.approx(0.15, abs=0.01)
+    # A slanted edge bows sideways as well: 10 km across over 100 km north was measured
+    # 35 m off on the grid's central meridian, and is further off away from it.
+    slanted = [[112.0, 41.0], [112.0 + 10_000 * _EAST_METRE, 41.0 + 100_000 / 111_320]]
+    assert 35.0 < rules.outline_drift_m([slanted]) < 50.0
+    # Straight north-south, only the grid bows it: 16 m was measured over 100 km there.
+    north_south = [(112.0, 41.0), (112.0, 41.0 + 100_000 / 111_320)]
+    assert 0.0 < rules.outline_drift_m([north_south]) < 20.0
+    assert rules.outline_drift_m(()) == 0.0
+
+
+def test_a_wide_outline_needs_more_room_around_a_tile_than_a_small_one():
+    metre = 1.0 / 111_320
+    tile = (112.05, 41.02, 112.06, 41.03)
+    old = capture(1, OLD, (112.0, 40.9, 112.3, 41.1), outline=False)
+
+    def over(room_m: float, width_m: float, west: float = 112.0):
+        """An outline whose south edge is ``room_m`` south of the tile."""
+        box = (west, tile[1] - room_m * metre, west + width_m * _EAST_METRE, 41.05)
+        return capture(2, NEW, box)
+
+    def hidden(cover) -> frozenset[int]:
+        return rules.MosaicIndex((old, cover)).tile(tile, "visual").hidden
+
+    # 15 km wide: its south edge may be 3.8 m off, so 3 m is not room enough and 7 m is.
+    assert hidden(over(3.0, 15_000)) == frozenset()
+    assert hidden(over(7.0, 15_000)) == frozenset({0})
+    # 3 km wide: 0.15 m off, and 3 m is plenty.
+    assert hidden(over(3.0, 3_000, west=112.04)) == frozenset({0})
 
 
 def test_a_tile_inside_a_box_or_a_hole_reads_everything():

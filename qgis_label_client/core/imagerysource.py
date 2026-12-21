@@ -210,18 +210,22 @@ class CaptureRecord:
     outline: bool = False
     #: Every ring of the footprint, holes too, read with the even-odd rule.
     shape: tuple[tuple[tuple[float, float], ...], ...] = ()
+    #: How far the footprint's edges, stored straight in degrees, may lie from the image's
+    #: own edges, in metres (:func:`outline_drift_m`).
+    drift: float = 0.0
 
     @property
     def date(self) -> str:
         return self.acquired[:10]
 
 
-#: The STAC property the platform sets on every capture it ingests: whether the capture's
-#: geometry outlines its pixels (``true``) or is only the georeferenced box of an image
-#: added from a lone GeoTIFF (``false``). Read exactly as the web viewer reads it.
+#: A STAC property saying whether the capture's geometry outlines its pixels. Today the
+#: platform writes only ``false``, on an image added from a lone GeoTIFF, whose geometry is
+#: its georeferenced box; ``true`` is honoured for the day it marks outlines outright.
+#: Read exactly as the web viewer reads it.
 OUTLINE_FLAG = "cvi:footprint_is_valid_pixel_outline"
-#: Written when ingest read a Maxar delivery's PIXEL_SHAPE: an outline, on captures
-#: ingested before the flag existed.
+#: What ingest records on reading a Maxar delivery's PIXEL_SHAPE. With no flag beside it,
+#: this record is what says the geometry is an outline: every Maxar capture has one.
 OUTLINE_SOURCE = "cvi:footprint"
 
 
@@ -306,6 +310,7 @@ def parse_catalog(document: Any) -> tuple[list[CaptureRecord], int | None, int |
                     and footprint_wkt is not None
                     and bool(extent.get("shape"))
                 ),
+                drift=outline_drift_m(extent.get("shape", ())),
                 **extent,
             )
         )
@@ -594,18 +599,55 @@ def stack_key(record: CaptureRecord) -> tuple[float, float, str]:
 COVER_TOLERANCE_M = 0.25
 
 #: How far inside a pixel outline a tile must lie, in metres, before the images under that
-#: outline are skipped for the tile. A stored outline's edges are straight in degrees and
-#: the pixels' edges straight in the delivery's UTM grid; over a long edge the two part by
-#: up to about a metre, so a tile that close to the edge is drawn whole.
+#: outline are skipped for the tile -- on top of the outline's own drift
+#: (:func:`outline_drift_m`), which is what grows with the length of its edges. This part
+#: is for what does not: rounding, and an outline traced a pixel or two off.
 TILE_COVER_MARGIN_M = 2.0
 
 _METRES_PER_DEGREE = 111_320.0
+_EARTH_RADIUS_M = _METRES_PER_DEGREE * 180.0 / math.pi
 
 
 def tolerance_at(latitude: float, metres: float = COVER_TOLERANCE_M) -> tuple[float, float]:
     """``metres`` in degrees at ``latitude``: ``(east-west, north-south)``."""
     north_south = metres / _METRES_PER_DEGREE
     return north_south / max(math.cos(math.radians(latitude)), 0.01), north_south
+
+
+#: Half a UTM zone and a little more, in radians of longitude: no edge of a delivery is
+#: further than this from the central meridian of the grid it was made on.
+_GRID_HALF_WIDTH = math.radians(3.5)
+
+
+def outline_drift_m(shape: Iterable[Ring]) -> float:
+    """How far a footprint's stored edges may lie from the image's own edges, in metres.
+
+    A footprint keeps only the corners of the vendor's outline. Between two corners the
+    stored edge is straight in degrees and the image's edge straight on the delivery's
+    metric grid (UTM), and neither is the shortest path, so they bow apart, most in the
+    middle. For an edge reaching ``east`` and ``north`` metres:
+
+    - straight in degrees is off the shortest path by ``east² · tan(latitude) / 8R``
+      north-south and ``east · north · tan(latitude) / 4R`` east-west;
+    - straight on the grid is off it by ``length · north · d / 8R²``, ``d`` being how far
+      the edge is from the grid's central meridian: half a zone at most.
+
+    Centimetres over a kilometre, 4 m over 15 km east-west at 41°N, tens of metres along
+    a slanted 100 km strip. The worst edge's sum of the three is returned. Checked
+    against UTM itself, edges up to 300 km anywhere in a zone, it falls short of how far
+    an edge really lies off by centimetres at most, which the margin beside it takes up.
+    """
+    worst = 0.0
+    for ring in shape:
+        for (lon1, lat1), (lon2, lat2) in pairwise(ring):
+            near, far = sorted((min(abs(lat1), 89.0), min(abs(lat2), 89.0)))
+            narrowing = math.cos(math.radians(near))
+            east = abs(lon2 - lon1) * _METRES_PER_DEGREE * narrowing
+            north = abs(lat2 - lat1) * _METRES_PER_DEGREE
+            in_degrees = (east * east + 2.0 * east * north) * math.tan(math.radians(far))
+            on_the_grid = math.hypot(east, north) * north * _GRID_HALF_WIDTH * narrowing
+            worst = max(worst, (in_degrees + on_the_grid) / (8.0 * _EARTH_RADIUS_M))
+    return worst
 
 
 def _grow(box: Box, x: float, y: float) -> Box:
@@ -803,7 +845,11 @@ def resolve_stack(
         if needs and _placeable(record):
             assert record.bounds is not None
             reaching = [
-                above for above in over.meeting(record.bounds) if needs <= set(above.assets)
+                above
+                for above in over.meeting(record.bounds)
+                # A catalog read while an image was being added can list one twice, and
+                # an image is not under itself.
+                if above.capture_id != record.capture_id and needs <= set(above.assets)
             ]
             is_covered = bool(reaching) and covered(record, reaching)
         shown = choices.get(record.capture_id, not is_covered)
@@ -874,16 +920,18 @@ class MosaicIndex:
     def tile(self, bounds: Box, asset: str) -> TilePlan:
         """What the tile at ``bounds`` (WGS84) draws: :class:`TilePlan`.
 
-        From the top down, the first image whose pixel outline holds the tile, and
-        :data:`TILE_COVER_MARGIN_M` around it, hides every image under it there, apart from
-        those somebody turned on.
+        From the top down, the first image whose pixel outline holds the tile, and a margin
+        around it, hides every image under it there, apart from those somebody turned on.
+        The margin is :data:`TILE_COVER_MARGIN_M` plus however far that outline's stored
+        edges may lie from its pixels' edges (:attr:`CaptureRecord.drift`).
         """
         records = tuple(self.covering(bounds, asset))
-        grown = _grow(bounds, *tolerance_at((bounds[1] + bounds[3]) / 2, TILE_COVER_MARGIN_M))
+        latitude = (bounds[1] + bounds[3]) / 2
         for index in range(len(records) - 1, 0, -1):
             record = records[index]
             if not record.outline or record.bounds is None:
                 continue
+            grown = _grow(bounds, *tolerance_at(latitude, TILE_COVER_MARGIN_M + record.drift))
             west, south, east, north = record.bounds
             if not (
                 west <= grown[0] and south <= grown[1] and east >= grown[2] and north >= grown[3]

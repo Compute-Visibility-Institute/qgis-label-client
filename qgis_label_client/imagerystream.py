@@ -850,9 +850,10 @@ class ImageryStreaming:
 
     def on_project_read(self) -> None:
         self._load_choices()
-        if mosaic_layers():
-            # The saved tile URL names no live port or token; give it this session's.
-            self._refresh_mosaic_layers()
+        # This project's choices are not the last one's: tiles drawn under those must not
+        # be served for it. The saved tile URL names no live port or token either; this
+        # gives it this session's.
+        self._bump_mosaic()
         if self._current() is not None and (footprints_layer() is not None or mosaic_layers()):
             self._load_catalog()
 
@@ -1091,6 +1092,7 @@ class ImageryStreaming:
 
         def work(feedback):
             records: list[CaptureRecord] = []
+            listed: set[str] = set()
             offset = 0
             total = None
             for _page in range(FOOTPRINT_MAX_PAGES):
@@ -1103,7 +1105,12 @@ class ImageryStreaming:
                     limit=FOOTPRINT_PAGE,
                 )
                 page, next_offset, total = rules.parse_catalog(document)
-                records.extend(page)
+                # Pages are counted from the newest image: one added between two requests
+                # pushes the last image of a page onto the next as well. Listed once.
+                for record in page:
+                    if record.capture_id not in listed:
+                        listed.add(record.capture_id)
+                        records.append(record)
                 if next_offset is None or not page or feedback.isCanceled():
                     break
                 offset = next_offset
@@ -1598,12 +1605,29 @@ class ImageryStreaming:
         self._choices_changed()
         under = (
             f" That includes {covered} image(s) under newer images, now downloaded as you "
-            "view them; select them and use Hide selected images to leave them out again."
+            "view them; Reset image choices leaves them out again."
             if covered
             else ""
         )
         self.plugin._message(
             f"The imagery layer draws every image again ({count} brought back).{under}"
+        )
+
+    def reset_choices(self) -> None:
+        """Forget what anybody turned off or on: back to what the layer draws by itself."""
+        count = len(self._hidden) + len(self._shown)
+        self._hidden.clear()
+        self._shown.clear()
+        self._choices_changed()
+        off = (
+            f" {len(self._covered)} image(s) wholly under newer images are left out and "
+            "not downloaded."
+            if self._covered
+            else ""
+        )
+        self.plugin._message(
+            f"Forgot {count} choice(s) about images: the imagery layer draws every image "
+            f"that newer images do not wholly cover.{off}"
         )
 
     def _choices_changed(self) -> None:
