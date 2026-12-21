@@ -472,8 +472,30 @@ into QGIS as ordinary raster layers, without downloading whole files.
   outlines turn grey). **Show selected images** draws them, even one under newer images,
   which is then downloaded as you view it, as before. **Show all images** draws every
   image, those under newer images too. These choices are saved in the project and kept
-  when the catalog is read again. **Reset image choices** forgets them all: every image
-  is drawn again, except one wholly under newer images.
+  when the catalog is read again; a new project starts from the defaults.
+- **Images in view** lists the catalog images whose footprints meet the map view, in the
+  order the imagery layer draws them, top first. It follows the map once the view stops
+  moving, and holds at most the top 200; zoom in to list the rest. Each row shows the
+  capture date, supplier, ground resolution and title, and says when an image is not
+  drawn: *Covered by newer images* (or *by images above*, in an order you dragged),
+  *Turned off*, *On though covered* (downloaded as you view it), *Refused by the server*,
+  or *No Visual or NIR image* (no tick box: the layer cannot draw it). Rows not drawn
+  are grey.
+  - **Tick or untick** a row to draw the image or leave it out: the same choice as Show
+    or Hide selected images, saved the same way. A covered image ticked on is downloaded
+    as you view it.
+  - **Drag rows** to change the order. The layer draws in that order, and an image is
+    covered only by the images above it in that order. The order is saved in the
+    project (`imagery_order`, top first). Dropping rows fixes the order of every row in
+    the list; any other image, including one the catalog gains later, goes directly
+    under the lowest of those rows that is newer than it, so it stays under all of them,
+    or on top if none is newer. So a new capture still goes on top, and a late-arriving
+    older one goes under the newer images you placed.
+  - **Select rows** to select their footprints, and the other way round; **double-click**
+    a row to zoom to its image.
+- **Reset to defaults** forgets every image turned on or off and the order dragged: newest
+  images on top again, and those wholly under newer ones off and not downloaded. It is
+  the way back after Show all images, too.
 - **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
   none selected, the newest images in view (up to six) -- as separate layers with their raw
   bands, for band combinations and stretches, the newest on top. Labels drawn over one
@@ -837,8 +859,9 @@ qgis_label_client/
 │   ├── asof.py          valid-time instants, both mechanisms
 │   ├── assets.py        signed URLs: parsing, redaction, layer matching
 │   ├── chunkcache.py    the on-disk LRU of streamed imagery chunks
+│   ├── imagerylist.py   the Images in view list: which images, what each row says
 │   ├── imageryproxy.py  the loopback HTTP server GDAL streams imagery from
-│   ├── imagerysource.py streamed layer sources, catalog records, zoom limits
+│   ├── imagerysource.py streamed layer sources, catalog records, zoom limits, order
 │   ├── streaming.py     byte ranges from the cache and signed URLs
 │   ├── collections.py   /collections parsing
 │   ├── coverage.py      survey-coverage classification
@@ -917,14 +940,16 @@ so the same tests exercise the real API.
 There are **no imagery fixtures and there never will be**, and no test touches the network:
 the imagery stream tests use bytes in memory and drive the HTTP handler over a socket pair.
 
-Two test files need QGIS's own libraries and are skipped without them:
-`test_imagerycover_geos.py` (which images cover which, by GEOS) and
-`test_imagerymosaic_gdal.py` (tiles drawn by GDAL from flat colours made in memory). On
-macOS, with pytest installed into a directory of its own:
+Three test files need QGIS's own libraries and are skipped without them:
+`test_imagerycover_geos.py` (which images cover which, by GEOS),
+`test_imagerymosaic_gdal.py` (tiles drawn by GDAL from flat colours made in memory) and
+`test_dockwidget_imagery_qt.py` (the Images in view list in a real Qt, with no window
+system). On macOS, with pytest installed into a directory of its own:
 
 ```bash
 PYTHONPATH=<that directory> /Applications/QGIS.app/Contents/MacOS/python -m pytest \
-    tests/test_imagerycover_geos.py tests/test_imagerymosaic_gdal.py
+    tests/test_imagerycover_geos.py tests/test_imagerymosaic_gdal.py \
+    tests/test_dockwidget_imagery_qt.py
 ```
 
 ---

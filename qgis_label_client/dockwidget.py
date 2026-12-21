@@ -21,7 +21,8 @@ from datetime import date, datetime, timezone
 
 from qgis.core import QgsApplication
 from qgis.gui import QgsCollapsibleGroupBox
-from qgis.PyQt.QtCore import QDate, QDateTime, Qt, QTime, pyqtSignal
+from qgis.PyQt.QtCore import QDate, QDateTime, Qt, QTime, QTimer, pyqtSignal
+from qgis.PyQt.QtGui import QBrush, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -48,6 +49,7 @@ from . import __version__
 from .core import recorded
 from .core.asof import AsOfMechanism
 from .core.collections import CollectionGroup
+from .core.imagerylist import ImageRow, summary
 from .core.imagerysource import ASSET_LABELS, DEFAULT_ASSET, STREAM_LIMIT
 from .core.registry import ClassRegistry
 from .core.tracks import Track, resolve
@@ -55,6 +57,22 @@ from .settings import PLACEHOLDER_API_URL
 
 #: Item data role carrying a collection id on a list row.
 COLLECTION_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+#: Item data roles on an "Images in view" row: its capture id, and whether it was ticked
+#: when drawn, so a tick is told apart from any other change to the row.
+IMAGE_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+TICKED_ROLE = int(Qt.ItemDataRole.UserRole) + 3
+
+
+class ImageList(QListWidget):
+    """The "Images in view" list. Rows are dragged within it; it says when one lands."""
+
+    dropped = pyqtSignal()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        super().dropEvent(event)
+        # Told once the drop is wholly done: the controller then refills the list, which
+        # must not happen inside Qt's own handling of the drag.
+        QTimer.singleShot(0, self.dropped.emit)
 
 
 def _as_qdatetime(moment: datetime) -> QDateTime:
@@ -208,11 +226,20 @@ class LabelClientDock(QDockWidget):
     imageryStreamRequested = pyqtSignal(str)
     imageryCacheClearRequested = pyqtSignal()
     #: Leave the selected footprints' images out of the combined layer, draw them even
-    #: under newer images, draw every image, or forget all of those choices.
+    #: under newer images, or draw every image.
     imageryHideSelectedRequested = pyqtSignal()
     imageryShowSelectedRequested = pyqtSignal()
     imageryShowAllRequested = pyqtSignal()
+    #: Forget every choice about images and the order dragged: back to newest on top.
     imageryResetChoicesRequested = pyqtSignal()
+    #: A row of "Images in view" ticked (True) or unticked: its capture id.
+    imageryImageToggled = pyqtSignal(str, bool)
+    #: Rows of "Images in view" dropped in a new order: their capture ids, top first.
+    imageryOrderChanged = pyqtSignal(list)
+    #: Rows of "Images in view" selected: their capture ids.
+    imageryRowsSelected = pyqtSignal(list)
+    #: A row of "Images in view" double-clicked: zoom to that image.
+    imageryZoomRequested = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(f"CVI Label Client — v{__version__}", parent)
@@ -232,6 +259,13 @@ class LabelClientDock(QDockWidget):
         self._write_access: bool | None = None
         self._editable_collection_ids: list[str] = []
         self._readonly_collection_ids: list[str] = []
+        # The "Images in view" rows as last drawn, and guards that keep the list's own
+        # refills and the controller's selections from being reported back as choices.
+        self._imagery_rows: tuple[ImageRow, ...] | None = None
+        self._imagery_filling = False
+        self._imagery_selecting = False
+        #: Rows the controller sent during a drag, not drawn: the drop asks again.
+        self._imagery_stale = False
         self.setAllowedAreas(
             Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
         )
@@ -473,7 +507,8 @@ class LabelClientDock(QDockWidget):
         hint = QLabel(
             "Stream purchased imagery from the server. Only the parts in view are "
             "downloaded, at the detail the zoom needs. Newer images draw on top; an image "
-            "wholly under newer ones starts off (grey outline) and is not downloaded.",
+            "wholly under newer ones starts off (grey outline) and is not downloaded. "
+            "Under Images in view, tick images on or off and drag them to reorder.",
             group,
         )
         hint.setWordWrap(True)
@@ -531,14 +566,38 @@ class LabelClientDock(QDockWidget):
         )
         self.imagery_show_all_button.clicked.connect(self.imageryShowAllRequested)
         everything.addWidget(self.imagery_show_all_button)
-        self.imagery_reset_button = QPushButton("Reset image choices", group)
+        self.imagery_reset_button = QPushButton("Reset to defaults", group)
         self.imagery_reset_button.setToolTip(
-            "Forget which images were hidden or shown here: every image is drawn again, "
-            "except one wholly under newer images, which is not downloaded."
+            "Forget every image turned on or off and the order you dragged: newest images "
+            "on top again, and those wholly under newer ones off and not downloaded."
         )
         self.imagery_reset_button.clicked.connect(self.imageryResetChoicesRequested)
         everything.addWidget(self.imagery_reset_button)
         layout.addLayout(everything)
+
+        heading = QLabel("<b>Images in view</b>", group)
+        heading.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(heading)
+        self.imagery_view_label = QLabel(summary(None), group)
+        self.imagery_view_label.setWordWrap(True)
+        self.imagery_view_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.imagery_view_label)
+        self.imagery_list = ImageList(group)
+        self.imagery_list.setAccessibleName("Images in view")
+        self.imagery_list.setToolTip(
+            "The images of the imagery layer in view, in the order drawn, top first. Tick "
+            "or untick one to draw it or leave it out; drag rows to change the order. "
+            "Selecting rows selects their footprints; double-click one to zoom to it."
+        )
+        self.imagery_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.imagery_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.imagery_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.imagery_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.imagery_list.itemChanged.connect(self._imagery_row_changed)
+        self.imagery_list.itemSelectionChanged.connect(self._imagery_rows_selected)
+        self.imagery_list.itemDoubleClicked.connect(self._imagery_row_activated)
+        self.imagery_list.dropped.connect(self._imagery_rows_dropped)
+        layout.addWidget(self.imagery_list)
 
         self.imagery_cache_label = QLabel("", group)
         self.imagery_cache_label.setWordWrap(True)
@@ -558,6 +617,110 @@ class LabelClientDock(QDockWidget):
 
     def set_imagery_cache(self, message: str) -> None:
         self.imagery_cache_label.setText(message)
+
+    # --- images in view -------------------------------------------------------
+
+    def set_imagery_rows(self, rows: Sequence[ImageRow], note: str) -> None:
+        """Draw the "Images in view" rows, top first. Rows as already drawn are left alone,
+        so a pan that changes nothing keeps the selection and the scroll position."""
+        self.imagery_view_label.setText(note)
+        drawn = tuple(rows)
+        if drawn == self._imagery_rows:
+            return
+        if self.imagery_list.state() == QAbstractItemView.State.DraggingState:
+            # A catalog or a refusal can land while a row is being dragged; refilling
+            # would pull rows from under the drag. The drop asks for fresh rows.
+            self._imagery_rows = None
+            self._imagery_stale = True
+            return
+        selected = set(self.selected_imagery_rows())
+        # The text colour at half strength: grey on a light theme and on a dark one alike,
+        # where a palette's own "disabled" colour may be the same as its text colour.
+        colour = self.imagery_list.palette().color(QPalette.ColorRole.Text)
+        colour.setAlpha(128)
+        greyed = QBrush(colour)
+        self._imagery_filling = True
+        try:
+            self.imagery_list.clear()
+            for row in drawn:
+                item = QListWidgetItem(row.text, self.imagery_list)
+                item.setData(IMAGE_ROLE, row.capture_id)
+                item.setData(TICKED_ROLE, row.ticked)
+                item.setToolTip(row.tooltip)
+                if row.checkable:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(
+                        Qt.CheckState.Checked if row.ticked else Qt.CheckState.Unchecked
+                    )
+                else:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                if row.greyed:
+                    item.setForeground(greyed)
+                if row.capture_id in selected:
+                    item.setSelected(True)
+            self._imagery_rows = drawn
+        finally:
+            self._imagery_filling = False
+
+    def imagery_row_ids(self) -> list[str]:
+        """The capture ids of the rows, top first, as they stand in the list."""
+        return [
+            str(self.imagery_list.item(index).data(IMAGE_ROLE))
+            for index in range(self.imagery_list.count())
+        ]
+
+    def selected_imagery_rows(self) -> list[str]:
+        return [str(item.data(IMAGE_ROLE)) for item in self.imagery_list.selectedItems()]
+
+    def select_imagery_rows(self, capture_ids: Iterable[str]) -> None:
+        """Select these rows, as the footprints selected on the map; reported to nobody."""
+        wanted = set(capture_ids)
+        self._imagery_selecting = True
+        try:
+            for index in range(self.imagery_list.count()):
+                item = self.imagery_list.item(index)
+                selected = item.data(IMAGE_ROLE) in wanted
+                if item.isSelected() != selected:
+                    item.setSelected(selected)
+        finally:
+            self._imagery_selecting = False
+
+    def _imagery_row_changed(self, item: QListWidgetItem) -> None:
+        if self._imagery_filling:
+            return
+        capture_id = item.data(IMAGE_ROLE)
+        ticked = item.checkState() == Qt.CheckState.Checked
+        # Any change to a row lands here; only a tick that differs from the drawn one is a
+        # choice. A row moved by a drag keeps its tick.
+        if not capture_id or ticked == bool(item.data(TICKED_ROLE)):
+            return
+        self._imagery_filling = True
+        try:
+            item.setData(TICKED_ROLE, ticked)
+        finally:
+            self._imagery_filling = False
+        self.imageryImageToggled.emit(str(capture_id), ticked)
+
+    def _imagery_rows_selected(self) -> None:
+        if self._imagery_filling or self._imagery_selecting:
+            return
+        self.imageryRowsSelected.emit(self.selected_imagery_rows())
+
+    def _imagery_row_activated(self, item: QListWidgetItem) -> None:
+        capture_id = item.data(IMAGE_ROLE)
+        if capture_id:
+            self.imageryZoomRequested.emit(str(capture_id))
+
+    def _imagery_rows_dropped(self) -> None:
+        order = self.imagery_row_ids()
+        before = [row.capture_id for row in self._imagery_rows or ()]
+        stale, self._imagery_stale = self._imagery_stale, False
+        # Whatever the controller answers, the rows now differ from those last drawn.
+        self._imagery_rows = None
+        if order != before or stale:
+            # Rows left stale during the drag are refreshed by this too, even if no order
+            # changed: the controller draws the rows again either way.
+            self.imageryOrderChanged.emit(order)
 
     def _build_reference_group(self, parent: QWidget) -> QWidget:
         group = _collapsible("Advanced reference layers", parent, collapsed=True)
@@ -817,6 +980,7 @@ class LabelClientDock(QDockWidget):
             self.imagery_show_selected_button,
             self.imagery_show_all_button,
             self.imagery_reset_button,
+            self.imagery_list,
         ):
             widget.setEnabled(available)
         self.imagery_clear_button.setEnabled(not self._busy)

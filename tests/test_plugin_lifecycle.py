@@ -88,6 +88,29 @@ def test_every_attachment_registers_a_teardown(fake_iface):
     assert len(plugin.teardown) == 0
 
 
+def test_five_reloads_leave_nothing_on_the_map_canvas(fake_iface):
+    """Images in view follows the canvas; every reload must let go of it again."""
+
+    class Canvas:
+        extentsChanged = Signal("extentsChanged")
+        selectionChanged = Signal("selectionChanged")
+
+    canvas = Canvas()
+    fake_iface.mapCanvas = lambda: canvas
+    plugin = LabelClientPlugin(fake_iface)
+    plugin.initGui()
+    assert len(canvas.extentsChanged.slots) == 1
+    assert len(canvas.selectionChanged.slots) == 1
+    assert {"imagery list view changes", "imagery list footprint selection"} <= set(
+        plugin.teardown.labels
+    )
+    plugin.unload()
+    for _ in range(4):
+        _cycle(LabelClientPlugin(fake_iface))
+    assert canvas.extentsChanged.slots == []
+    assert canvas.selectionChanged.slots == []
+
+
 def test_in_flight_tasks_are_cancelled_on_unload(fake_iface):
     plugin = LabelClientPlugin(fake_iface)
     plugin.initGui()

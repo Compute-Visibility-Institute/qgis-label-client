@@ -21,13 +21,32 @@ most recent entries into `metadata.txt` at release time.
   read for that tile either. The same rule as the web viewer.
 - **Show selected images** draws the selected footprints' images, even under newer
   images; **Show all images** now includes those too. Choices are saved in the project,
-  and the new **Reset image choices** forgets them all.
+  and the new **Reset to defaults** forgets them all.
 
 ### Fixed
 
 - **Imagery: another project's hidden images.** Opening a project in the same session
   no longer shows imagery tiles drawn for the project open before it, with that
   project's images hidden or shown.
+
+### Added
+
+- **Imagery: Images in view.** A list in the Imagery section of the panel shows the
+  catalog images in the map view, in the order the imagery layer draws them, top first,
+  with date, supplier, resolution and title. Grey rows say why an image is not drawn:
+  covered, turned off, refused by the server, or no Visual or NIR image. It follows the
+  map once the view settles.
+  - **Tick or untick** an image to draw it or leave it out, as with Show or Hide
+    selected images; a covered image ticked on is downloaded as you view it.
+  - **Drag rows** to reorder. The imagery layer draws in that order, and works out which
+    images are covered in it too. The order is saved in the project. Images you have not
+    placed, including new ones, go under the lowest placed image newer than them, or
+    on top if none is newer.
+  - Selecting rows selects their footprints, and the other way round; double-click a
+    row to zoom to it.
+- **Reset to defaults** forgets every image turned on or off and the order dragged:
+  newest on top again, with images wholly under newer ones off. A new project starts
+  from the defaults too, rather than with the choices of the project open before it.
 
 ## [0.4.0] - 2026-12-07
 

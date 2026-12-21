@@ -14,6 +14,9 @@ THE COMBINED LAYER
 :class:`MosaicIndex` decides what each tile shows: every shown capture whose footprint
 meets the tile, newest capture on top whatever its resolution -- the order the web viewer
 uses (:func:`stack_key`) -- and which capture is under a point, for a label's date.
+Somebody may drag images into an order of their own; :func:`stack_order` merges it with
+the default, and that one order is what is drawn and what decides which image covers
+which.
 
 :func:`resolve_stack` decides which captures are shown. An image wholly under the pixel
 outlines of the shown images over it starts off, and nothing of it is fetched, unless
@@ -34,7 +37,7 @@ import threading
 import xml.etree.ElementTree as ElementTree
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from typing import Any
@@ -590,6 +593,95 @@ def stack_key(record: CaptureRecord) -> tuple[float, float, str]:
     return (_capture_time(record.acquired), -resolution, record.capture_id)
 
 
+# --- the order somebody set by dragging --------------------------------------------------
+#
+# The override is a list of capture ids, top first: the images whose order somebody fixed
+# by dragging rows in the "Images in view" list. Every row of a list that was dropped is
+# in it, in the order it was dropped in. The order drawn merges it with the default:
+#
+# * images in the override keep its order among themselves;
+# * every other image -- one never in a dropped list, or one the catalog gained later --
+#   goes directly under the lowest-placed image of the override that is newer than it by
+#   default, so it stays under all of them; with none newer, it goes on top. Several such
+#   images in one place keep the default order among themselves.
+#
+# So a capture newer than everything goes on top, and one older than everything goes to
+# the bottom, whatever was dragged. Ids no longer in the catalog stay in the override, so
+# an image that comes back takes its place again.
+
+
+def stack_order(
+    records: Iterable[CaptureRecord], override: Sequence[str] = ()
+) -> list[CaptureRecord]:
+    """Every record, top first: the default order (:func:`stack_key`) with ``override``."""
+    default = sorted(records, key=stack_key, reverse=True)
+    present = {record.capture_id: record for record in default}
+    listed = [capture_id for capture_id in dict.fromkeys(override) if capture_id in present]
+    if not listed:
+        return default
+    place = {capture_id: index for index, capture_id in enumerate(listed)}
+    # The images not in the override, gathered under the lowest-placed listed image newer
+    # than them (None: no listed image is newer, so on top). Walking from the newest
+    # down, that is the lowest-placed listed image met so far.
+    under: dict[str | None, list[CaptureRecord]] = {}
+    lowest: str | None = None
+    for record in default:
+        index = place.get(record.capture_id)
+        if index is None:
+            under.setdefault(lowest, []).append(record)
+        elif lowest is None or index > place[lowest]:
+            lowest = record.capture_id
+    order = list(under.get(None, ()))
+    for capture_id in listed:
+        order.append(present[capture_id])
+        order.extend(under.get(capture_id, ()))
+    return order
+
+
+def stack_ranks(order: Sequence[CaptureRecord]) -> dict[str, int]:
+    """Each capture's place in ``order`` (top first), counted from the bottom: 0 is lowest."""
+    last = len(order) - 1
+    return {record.capture_id: last - index for index, record in enumerate(order)}
+
+
+def order_key(ranks: Mapping[str, int] | None) -> Callable[[CaptureRecord], Any]:
+    """Sort key, bottom first: by ``ranks`` (:func:`stack_ranks`) when given, else by date."""
+    if not ranks:
+        return stack_key
+    return lambda record: ranks.get(record.capture_id, -1)
+
+
+def reorder(override: Sequence[str], current: Sequence[str], dropped: Sequence[str]) -> list[str]:
+    """The override once the rows ``dropped`` (capture ids, top first) were dropped in that order.
+
+    ``current`` is every image as drawn just before, top first (:func:`stack_order`). The
+    dropped images take the places they held among the listed images, in their new order.
+    Listed images that were not dropped keep their places; an image never listed stays
+    under the lowest listed image newer than it, so it may move with that image.
+    """
+    order = list(dict.fromkeys(override))
+    known = set(current)
+    dropped = [capture_id for capture_id in dict.fromkeys(dropped) if capture_id in known]
+    moving = set(dropped)
+    listed = set(order)
+    # First list the dropped images that were not yet listed, each straight after the
+    # listed image drawn nearest above it. That changes nothing drawn: each sat under it,
+    # and so does every unlisted image that sat under it after this one.
+    above: str | None = None
+    for capture_id in current:
+        if capture_id in listed:
+            above = capture_id
+        elif capture_id in moving:
+            order.insert(order.index(above) + 1 if above is not None else 0, capture_id)
+            listed.add(capture_id)
+            above = capture_id
+    # Then put them in their new order, in the places they hold.
+    places = [index for index, capture_id in enumerate(order) if capture_id in moving]
+    for index, capture_id in zip(places, dropped, strict=True):
+        order[index] = capture_id
+    return order
+
+
 # --- which images other images cover -----------------------------------------------------
 
 #: How far covering outlines may fall short of the image under them and still cover it, in
@@ -746,6 +838,28 @@ def shape_contains_box(shape: Sequence[Ring], box: Box) -> bool:
     return not any(_enters(a, b, box) for ring in shape for a, b in pairwise(ring))
 
 
+def footprint_meets_box(record: CaptureRecord, box: Box) -> bool:
+    """Whether the capture's footprint meets ``box`` (WGS84), not just its bounding box.
+
+    A footprint known only by its box meets what its box meets. Otherwise: a vertex of the
+    footprint in the box, an edge through it, or -- with neither -- the box wholly inside.
+    """
+    if record.bounds is None or not _meet(record.bounds, box):
+        return False
+    shape = record.shape or record.rings
+    if not shape:
+        return True
+    west, south, east, north = box
+    for ring in shape:
+        for lon, lat in ring:
+            if west <= lon <= east and south <= lat <= north:
+                return True
+    if any(_enters(a, b, box) for ring in shape for a, b in pairwise(ring)):
+        return True
+    middle = ((west + east) / 2, (south + north) / 2)
+    return sum(_contains(ring, *middle) for ring in shape) % 2 == 1
+
+
 @dataclass(frozen=True)
 class StackState:
     """One image in the combined layer: drawn or not, and whether images over it cover it."""
@@ -825,6 +939,7 @@ def resolve_stack(
     covered: CoverTest,
     *,
     unusable: Collection[str] = (),
+    ranks: Mapping[str, int] | None = None,
 ) -> dict[str, StackState]:
     """Which images the combined layer draws, by capture id.
 
@@ -836,10 +951,13 @@ def resolve_stack(
     Only an image that can be drawn covers: shown, with a pixel outline, not ``unusable``
     (refused by the API), and holding every rendering of the combined layer the covered
     image has, so it covers it in the Visual layer and in the NIR layer alike.
+
+    "Over" is the order drawn: ``ranks`` (:func:`stack_ranks`) when somebody dragged
+    images into an order of their own, else newest on top.
     """
     states: dict[str, StackState] = {}
     over = _Grid()
-    for record in sorted(records, key=stack_key, reverse=True):
+    for record in sorted(records, key=order_key(ranks), reverse=True):
         needs = _mosaic_assets(record)
         is_covered = False
         if needs and _placeable(record):
@@ -887,12 +1005,14 @@ class MosaicIndex:
 
     ``hidden`` are left out: turned off, covered by default, or refused. ``chosen`` were
     turned on by somebody: such an image is read wherever it is in view, as before covers
-    were worked out, even under an image that hides it in a tile.
+    were worked out, even under an image that hides it in a tile. ``ranks`` is the order
+    drawn (:func:`stack_ranks`); without it, newest on top (:func:`stack_key`).
     """
 
     records: tuple[CaptureRecord, ...] = ()
     hidden: frozenset[str] = frozenset()
     chosen: frozenset[str] = frozenset()
+    ranks: Mapping[str, int] = field(default_factory=dict, compare=False)
 
     def _drawn(self, asset: str) -> list[CaptureRecord]:
         return [
@@ -915,7 +1035,7 @@ class MosaicIndex:
             and record.bounds[1] < north
             and record.bounds[3] > south
         ]
-        return sorted(found, key=stack_key)
+        return sorted(found, key=order_key(self.ranks))
 
     def tile(self, bounds: Box, asset: str) -> TilePlan:
         """What the tile at ``bounds`` (WGS84) draws: :class:`TilePlan`.
