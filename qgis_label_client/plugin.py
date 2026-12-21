@@ -397,6 +397,10 @@ class LabelClientPlugin:
         self.dock.imageryShowSelectedRequested.connect(self.imagery.show_selected)
         self.dock.imageryShowAllRequested.connect(self.imagery.show_all)
         self.dock.imageryResetChoicesRequested.connect(self.imagery.reset_choices)
+        self.dock.imageryImageToggled.connect(self.imagery.set_image_shown)
+        self.dock.imageryOrderChanged.connect(self.imagery.set_order)
+        self.dock.imageryRowsSelected.connect(self.imagery.select_footprints)
+        self.dock.imageryZoomRequested.connect(self.imagery.zoom_to_image)
 
     def _restore_settings(self) -> None:
         if self.dock is None:
@@ -664,7 +668,7 @@ class LabelClientPlugin:
         # brings back the same layer ids, which must be watched again.
         self._source_watches.clear()
         self._project_reading = False
-        # Choices about images belong to the project that is gone.
+        # Choices about images and their order belong to the project that is gone.
         self.imagery.on_project_cleared()
         # The layers they name went with the project: a re-opened one is warned about anew.
         for item, _ids in self._stale_warnings:

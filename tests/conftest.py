@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -28,6 +29,34 @@ def _clean_stub_state():
 @pytest.fixture
 def repo_root() -> Path:
     return REPO_ROOT
+
+
+@pytest.fixture(scope="session")
+def qgis_app():
+    """The QGIS application, for tests that need real widgets. No window system.
+
+    Inside the QGIS Python environment only; a test asking for it is skipped elsewhere.
+    Made once for the whole run and ended once: a process holds one application, and one
+    that is never ended leaves QGIS's providers and registries to be torn down by the
+    interpreter's exit, in no particular order.
+    """
+    import qgis.core
+    from qgis_stubs import StubMeta
+
+    if isinstance(qgis.core.QgsGeometry, StubMeta):
+        pytest.skip("needs a real Qt and QGIS")
+    from qgis.core import QgsApplication
+
+    running = QgsApplication.instance()
+    if running is not None:
+        # Somebody else's, QGIS itself included: theirs to end.
+        yield running
+        return
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    application = QgsApplication([], True)
+    application.initQgis()
+    yield application
+    application.exitQgis()
 
 
 class FakeMessageItem:

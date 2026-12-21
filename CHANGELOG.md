@@ -29,9 +29,9 @@ most recent entries into `metadata.txt` at release time.
   sign-in.
 - **Show selected images** draws the selected footprints' images, even under newer
   images; **Show all images** now includes those too, and says how many it turned on.
-  Choices are saved in the project, and the new **Reset image choices** forgets them
-  all. A choice is remembered only where it differs from what the layer does by itself,
-  so turning an image off and on again leaves it as it was.
+  Choices are saved in the project, and the new **Reset to defaults** forgets them all.
+  A choice is remembered only where it differs from what the layer does by itself, so
+  turning an image off and on again leaves it as it was.
 
 ### Fixed
 
@@ -50,6 +50,28 @@ most recent entries into `metadata.txt` at release time.
 - **Imagery footprints: "only the newest N were loaded"** is now said only when the
   catalog has more pages than are read, not when an image was added while it was read;
   then the catalog is read again, so the new image is not missed.
+
+### Added
+
+- **Imagery: Images in view.** A list in the Imagery section of the panel shows the
+  catalog images in the map view, in the order the imagery layer draws them, top first,
+  with date, supplier, resolution and title. Grey rows say why an image is not drawn:
+  covered, turned off, could not be read and being tried again, refused by the server,
+  or no Visual or NIR image. It follows the map once the view settles, and on a rotated
+  map lists what the map shows, not what its bounding box holds.
+  - **Tick or untick** an image to draw it or leave it out, as with Show or Hide
+    selected images; a covered image ticked on is downloaded as you view it. A click on
+    a tick box does not select the row.
+  - **Drag rows** to reorder. The imagery layer draws in that order, and works out which
+    images are covered in it too. The order is saved in the project. Images you have not
+    placed, including new ones, go under the lowest placed image newer than them, or
+    on top if none is newer.
+  - Selecting rows selects their footprints, and the other way round; footprints the
+    list does not hold stay as they were selected on the map. Double-click a row, off
+    its tick box, to zoom to it.
+- **Reset to defaults** forgets every image turned on or off and the order dragged:
+  newest on top again, with images wholly under newer ones off. A new project starts
+  from the defaults too, rather than with the choices of the project open before it.
 
 ## [0.4.0] - 2026-12-07
 
