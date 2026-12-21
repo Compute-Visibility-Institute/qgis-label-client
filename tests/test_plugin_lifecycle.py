@@ -62,7 +62,11 @@ def test_loading_into_an_open_project_reads_its_image_choices(fake_iface, monkey
 
     hidden = "2c8aecc6-d81b-4280-9140-6e23d782a212"
     shown = "3d9bfdd7-e92c-4391-a251-7f34e893b323"
-    saved = {imagerystream._HIDDEN_KEY: hidden, imagerystream._SHOWN_KEY: shown}
+    saved = {
+        imagerystream._HIDDEN_KEY: hidden,
+        imagerystream._SHOWN_KEY: shown,
+        imagerystream._ORDER_KEY: f"{shown},{hidden}",
+    }
     monkeypatch.setattr(
         QgsProject.instance(),
         "readEntry",
@@ -72,9 +76,12 @@ def test_loading_into_an_open_project_reads_its_image_choices(fake_iface, monkey
     plugin = LabelClientPlugin(fake_iface)
     plugin.initGui()
     assert plugin.imagery._hidden == {hidden} and plugin.imagery._shown == {shown}
+    # The order dragged too: ignored, it would be erased by the next choice saved.
+    assert plugin.imagery._order == [shown, hidden]
     # A new project starts from what the layer draws by itself.
     plugin._on_project_cleared()
     assert plugin.imagery._hidden == set() and plugin.imagery._shown == set()
+    assert plugin.imagery._order == []
     plugin.unload()
 
 

@@ -789,6 +789,53 @@ def test_a_tick_is_the_same_choice_as_show_or_hide_selected(listed):
     assert (set(streaming._shown), set(streaming._hidden)) == by_tick
 
 
+def test_a_tick_that_changes_nothing_is_not_remembered(listed):
+    """Unticked and ticked again, an image is as it was. Remembered as turned on, it
+    would be drawn, and downloaded, under images that come to cover it later."""
+    streaming, project = listed.streaming, listed.project
+    streaming.set_image_shown(COVER.capture_id, False)
+    streaming.set_image_shown(COVER.capture_id, True)
+    assert (streaming._shown, streaming._hidden) == (set(), set())
+    assert _saved(project, "imagery_shown") == "" and _saved(project, "imagery_hidden") == ""
+    # A covered image ticked and unticked is covered again, not turned off: turning off
+    # the image over it brings it back, as it would any covered image.
+    streaming.set_image_shown(COVERED.capture_id, True)
+    streaming.set_image_shown(COVERED.capture_id, False)
+    assert (streaming._shown, streaming._hidden) == (set(), set())
+    assert [row.state for row in listed.plugin.dock.rows] == ["shown", "covered"]
+    streaming.set_image_shown(COVER.capture_id, False)
+    assert [row.state for row in listed.plugin.dock.rows] == ["off", "shown"]
+
+
+def test_an_image_that_could_not_be_drawn_says_so_in_the_list(listed):
+    streaming, dock = listed.streaming, listed.plugin.dock
+    _sign_in(streaming)
+    streaming._on_undrawn(COVER.capture_id)
+    streaming._rebuild_changed()
+    # Ticked still, and tried again; the image under it is drawn meanwhile.
+    assert [(row.state, row.ticked) for row in dock.rows] == [("failing", True), ("shown", True)]
+    streaming._retry_failing()
+    assert [row.state for row in dock.rows] == ["shown", "covered"]
+
+
+def test_a_turned_view_lists_only_the_images_it_shows(listed):
+    """A rotated map: the view's box in degrees reaches past its corners."""
+    streaming, dock = listed.streaming, listed.plugin.dock
+    corner = capture(8, NEW, (-29.9, 10.1, -29.895, 10.105))
+    streaming._records = (COVERED, COVER, corner)
+    streaming._rebuild_index()
+    assert corner.capture_id in dock.ids()
+    streaming._view_polygon = lambda: [
+        (-29.95, 9.99),
+        (-29.89, 10.05),
+        (-29.95, 10.11),
+        (-30.01, 10.05),
+    ]
+    streaming.refresh_view_list()
+    assert dock.ids() == [COVER.capture_id, COVERED.capture_id]
+    assert dock.note == "2 image(s) in view, top first."
+
+
 #: Two pixel outlines: a small new image over part of a large old one.
 SMALL = capture(3, NEW, (-30.0, 10.0, -29.9, 10.1))
 LARGE = capture(4, OLD, (-30.05, 9.95, -29.85, 10.15))
@@ -825,6 +872,28 @@ def test_dragging_rows_sets_the_order_drawn_and_covered(stacked):
     streaming.set_image_shown(SMALL.capture_id, True)
     plan = streaming._index.tile((-29.96, 10.04, -29.94, 10.06), "visual")
     assert [record.capture_id for record in plan.records] == [SMALL.capture_id, LARGE.capture_id]
+
+
+def test_messages_name_the_images_above_in_an_order_somebody_dragged(stacked):
+    """The large old image dragged on top: what covers the small one is not newer."""
+    streaming = stacked.streaming
+    streaming.set_order([LARGE.capture_id, SMALL.capture_id])
+    assert "1 image(s) wholly under the images above them start off" in streaming._covered_text()
+    streaming._announce_mosaic(SimpleNamespace(name=lambda: "Imagery"), added=False)
+    assert "in the order you dragged" in stacked.messages[-1]
+    streaming.show_images([SMALL.capture_id])
+    assert "under the images above them" in stacked.messages[-1]
+    assert "although those images hide them" in stacked.messages[-1]
+    streaming.set_image_shown(SMALL.capture_id, False)
+    streaming.show_all()
+    assert "1 image(s) under the images above them" in stacked.messages[-1]
+    assert not any("newer" in message for message in stacked.messages)
+    # Back to the defaults, the images above are the newer ones again.
+    streaming.reset_choices()
+    streaming.show_images([LARGE.capture_id])
+    assert "newest images on top" in stacked.messages[-2]
+    streaming._announce_mosaic(SimpleNamespace(name=lambda: "Imagery"), added=False)
+    assert "newer images on top" in stacked.messages[-1]
 
 
 def test_the_order_dragged_is_restored_with_the_project(stacked):
@@ -949,7 +1018,8 @@ def test_selecting_rows_selects_their_footprints_and_back(listed, monkeypatch):
     layer = FakeFootprints((COVERED, COVER), on_select=streaming._map_selection_changed)
     monkeypatch.setattr(imagerystream, "footprints_layer", lambda project=None: layer)
 
-    streaming.select_footprints([COVER.capture_id])
+    rows = [COVER.capture_id, COVERED.capture_id]
+    streaming.select_footprints([COVER.capture_id], rows)
     assert layer.selected == [11]
     # The map's answer to that selection is not echoed back to the list.
     assert dock.selected is None
@@ -960,3 +1030,42 @@ def test_selecting_rows_selects_their_footprints_and_back(listed, monkeypatch):
     assert dock.selected == [COVERED.capture_id, COVER.capture_id]
     # The footprints were read once, not per selection.
     assert layer.reads == 1
+
+
+def test_selecting_a_row_leaves_the_footprints_the_list_does_not_hold(listed, monkeypatch):
+    """Footprints selected on the map for Hide or Show selected images, one of them out
+    of view: a click in the list changes only the footprints of its own rows."""
+    streaming = listed.streaming
+    elsewhere = capture(7, OLD, (-28.0, 12.0, -27.9, 12.1))
+    selections: list[list[int]] = []
+    layer = FakeFootprints(
+        (COVERED, COVER, elsewhere), on_select=lambda layer: selections.append(layer.selected)
+    )
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda project=None: layer)
+    rows = [COVER.capture_id, COVERED.capture_id]
+    layer.selected = [10, 12]
+
+    streaming.select_footprints([COVER.capture_id], rows)
+    assert layer.selected == [11, 12]
+    # Rows unselected unselect their own footprints, and no others.
+    streaming.select_footprints([], rows)
+    assert layer.selected == [12]
+    # A selection that changes nothing on the map is not made again.
+    streaming.select_footprints([], rows)
+    assert selections == [[11, 12], [12]]
+
+
+def test_rows_listed_anew_are_selected_with_their_footprints(listed, monkeypatch):
+    """Footprints selected on the map, then the view moved over them: their rows are new
+    to the list, and selected."""
+    streaming, dock = listed.streaming, listed.plugin.dock
+    layer = FakeFootprints((COVERED, COVER))
+    layer.selected = [10]
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda project=None: layer)
+    streaming.refresh_view_list()
+    assert dock.selected == [COVERED.capture_id]
+    # With no footprints layer the list's own selection is left alone.
+    dock.selected = None
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda project=None: None)
+    streaming.refresh_view_list()
+    assert dock.selected is None

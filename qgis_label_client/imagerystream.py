@@ -39,6 +39,7 @@ in the plugin. Everything that touches layers or widgets runs on the main thread
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 import time
 import zipfile
@@ -65,6 +66,7 @@ from qgis.core import (
     QgsMarkerSymbol,
     QgsNetworkAccessManager,
     QgsPathResolver,
+    QgsPointXY,
     QgsProject,
     QgsProperty,
     QgsRasterLayer,
@@ -169,6 +171,10 @@ _ORDER_KEY = "imagery_order"
 #: How long the view must stay still before "Images in view" is listed again, so a pan
 #: or a zoom redraws the list once rather than at every step.
 VIEW_LIST_DELAY_MS = 400
+
+#: Points given along each side of the map view when its outline is expressed in degrees:
+#: a side straight on the map is not straight in degrees.
+VIEW_SIDE_POINTS = 8
 
 #: Footprints get a marker at their centre when zoomed out past this scale, so a 3 km
 #: scene is still findable on a map of the whole country.
@@ -573,7 +579,8 @@ class ImageryStreaming:
         # "Images in view": the timer that waits for the view to settle, the footprints
         # layer's feature ids by capture id, and a guard against selections echoing back.
         self._view_timer: QTimer | None = None
-        self._footprint_ids: tuple[str, dict[str, int]] | None = None
+        #: The footprints layer's id, its feature ids by capture id, and the other way.
+        self._footprint_ids: tuple[str, dict[str, int], dict[int, str]] | None = None
         self._selecting = False
         self.closed = False
 
@@ -1433,6 +1440,40 @@ class ImageryStreaming:
             return None
         return west, south, east, north
 
+    def _view_polygon(self) -> list[tuple[float, float]] | None:
+        """The map view's own outline in WGS84, or ``None`` where it cannot be had.
+
+        Not the box :meth:`_canvas_bbox` gives: on a rotated map that box reaches past the
+        view's corners, and so it does in a projection whose view bends in degrees.
+        """
+        try:
+            settings = self.plugin.iface.mapCanvas().mapSettings()
+            corners = [(point.x(), point.y()) for point in settings.visiblePolygon()]
+            if len(corners) < 3:
+                return None
+            transform = QgsCoordinateTransform(
+                settings.destinationCrs(),
+                QgsCoordinateReferenceSystem("EPSG:4326"),
+                QgsProject.instance(),
+            )
+            ring = []
+            for (ax, ay), (bx, by) in zip(corners, corners[1:] + corners[:1], strict=True):
+                for step in range(VIEW_SIDE_POINTS):
+                    part = step / VIEW_SIDE_POINTS
+                    point = transform.transform(
+                        QgsPointXY(ax + (bx - ax) * part, ay + (by - ay) * part)
+                    )
+                    ring.append((float(point.x()), float(point.y())))
+        except Exception:  # noqa: BLE001 - the view's box in degrees is used by itself
+            return None
+        lons = [lon for lon, _lat in ring]
+        if not all(math.isfinite(value) for point in ring for value in point):
+            return None
+        if max(lons) - min(lons) > 180.0:
+            # Across the antimeridian, or most of the world: no one ring in degrees.
+            return None
+        return ring
+
     def stream(
         self,
         records: list[CaptureRecord] | None,
@@ -1631,9 +1672,10 @@ class ImageryStreaming:
     def _announce_mosaic(self, layer, *, added: bool) -> None:
         scale = rules.zoom_scale(rules.MOSAIC_MIN_ZOOM) * 1.2
         first = f"Added {layer.name()!r}" if added else f"{layer.name()!r} is on"
+        order = "in the order you dragged" if self._custom_order else "newer images on top"
         self.plugin._message(
             f"{first}: every image you can access, drawn when zoomed in past "
-            f"1:{scale:,.0f}, newer images on top. Only the tiles in view are downloaded. "
+            f"1:{scale:,.0f}, {order}. Only the tiles in view are downloaded. "
             "Under Images in view in the panel, tick images on or off and drag them to "
             "reorder."
             f"{self._covered_text()}",
@@ -1783,10 +1825,15 @@ class ImageryStreaming:
         if not self._covered:
             return ""
         return (
-            f" {len(self._covered)} image(s) wholly under newer images start off and are "
+            f" {len(self._covered)} image(s) wholly under {self._above()} start off and are "
             "not downloaded; their outlines are grey. Tick one under Images in view, or "
             "select it and use Show selected images, to draw it anyway."
         )
+
+    def _above(self) -> str:
+        """What the images over some images are called in a message: newer, unless the
+        order drawn is one somebody dragged."""
+        return imagerylist.above_words(self._custom_order, several=True)
 
     def hide_selected(self) -> None:
         capture_ids = self._selected_ids()
@@ -1833,9 +1880,10 @@ class ImageryStreaming:
         wanted = self._choose(capture_ids, True)
         # Counted once they are on: an image may be covered only by one turned on with it.
         covered = self._on_though_covered(wanted)
+        hiding = "those images" if self._custom_order else "the newer images"
         under = (
-            f" {covered} of them are under newer images: they are now downloaded as you "
-            "view them, although the newer images hide them."
+            f" {covered} of them are under {self._above()}: they are now downloaded as "
+            f"you view them, although {hiding} hide them."
             if covered
             else ""
         )
@@ -1856,8 +1904,8 @@ class ImageryStreaming:
         # the images under it under a newer image again.
         covered = self._on_though_covered(everything)
         under = (
-            f" That includes {covered} image(s) under newer images, now downloaded as you "
-            "view them; Reset to defaults leaves them out again."
+            f" That includes {covered} image(s) under {self._above()}, now downloaded as "
+            "you view them; Reset to defaults leaves them out again."
             if covered
             else ""
         )
@@ -1960,12 +2008,22 @@ class ImageryStreaming:
         if self._records is None:
             dock.set_imagery_rows([], imagerylist.summary(None))
             return
-        visible = imagerylist.in_view(self._drawn, self._canvas_bbox(quiet=True))
+        box = self._canvas_bbox(quiet=True)
+        polygon = self._view_polygon() if box is not None else None
+        visible = imagerylist.in_view(self._drawn, box, polygon)
         rows = imagerylist.rows(
-            visible, self._states, self._refused, custom_order=self._custom_order
+            visible,
+            self._states,
+            self._refused,
+            failing=self._failing,
+            custom_order=self._custom_order,
         )
         note = imagerylist.summary(len(visible), custom_order=self._custom_order)
         dock.set_imagery_rows(rows, note)
+        # Rows new to the list are selected if their footprints already are on the map.
+        footprints = footprints_layer()
+        if footprints is not None:
+            dock.select_imagery_rows(self._selected_on_map(footprints))
 
     def _footprint_index(self, layer) -> dict[str, int]:
         """The footprints layer's feature ids by capture id, read once per filling."""
@@ -1979,19 +2037,37 @@ class ImageryStreaming:
             value = feature["capture_id"]
             if isinstance(value, str):
                 found[value.lower()] = feature.id()
-        self._footprint_ids = (layer.id(), found)
+        self._footprint_ids = (layer.id(), found, {fid: cid for cid, fid in found.items()})
         return found
 
-    def select_footprints(self, capture_ids: Iterable[str]) -> None:
-        """Rows selected in Images in view: select their footprints on the map."""
+    def _selected_on_map(self, footprints) -> list[str]:
+        """The capture ids of the footprints selected on the map."""
+        self._footprint_index(footprints)
+        assert self._footprint_ids is not None
+        by_feature = self._footprint_ids[2]
+        return [by_feature[fid] for fid in footprints.selectedFeatureIds() if fid in by_feature]
+
+    def select_footprints(self, selected: Iterable[str], listed: Iterable[str]) -> None:
+        """Rows selected in Images in view: select their footprints on the map.
+
+        ``listed`` are all the rows of the list. Only their footprints are selected or
+        unselected, as their rows are. A footprint the list does not hold -- out of view,
+        or past the rows it shows -- stays as it was selected on the map, so selecting a
+        row does not undo a selection made there for Hide or Show selected images.
+        """
         layer = footprints_layer()
         if layer is None or self._selecting:
             return
         ids = self._footprint_index(layer)
-        wanted = [ids[cid] for cid in capture_ids if cid in ids]
+        wanted = {ids[cid] for cid in selected if cid in ids}
+        ruled = {ids[cid] for cid in listed if cid in ids}
+        before = set(layer.selectedFeatureIds())
+        after = (before - ruled) | wanted
+        if after == before:
+            return
         self._selecting = True
         try:
-            layer.selectByIds(wanted)
+            layer.selectByIds(sorted(after))
         finally:
             self._selecting = False
 
@@ -2008,10 +2084,7 @@ class ImageryStreaming:
             or layer.id() != footprints.id()
         ):
             return
-        by_feature = {fid: cid for cid, fid in self._footprint_index(footprints).items()}
-        dock.select_imagery_rows(
-            by_feature[fid] for fid in footprints.selectedFeatureIds() if fid in by_feature
-        )
+        dock.select_imagery_rows(self._selected_on_map(footprints))
 
     def zoom_to_image(self, capture_id: str) -> None:
         """A row of Images in view double-clicked: show all of that image."""

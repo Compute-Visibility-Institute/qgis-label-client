@@ -507,6 +507,9 @@ class QListWidgetItem(Stub):
     def text(self) -> str:
         return self._text
 
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt naming
+        self._text = text
+
     def setFlags(self, flags: Any) -> None:  # noqa: N802 - Qt naming
         self._flags = flags
 

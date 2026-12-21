@@ -22,8 +22,10 @@ from .imagerysource import (
     MOSAIC_ASSETS,
     Box,
     CaptureRecord,
+    Point,
     StackState,
     footprint_meets_box,
+    footprint_meets_polygon,
 )
 
 #: Most rows the list holds: the top of the stack in view. Zoomed out over many images,
@@ -43,6 +45,8 @@ COVERED = "covered"
 OFF = "off"
 #: The server refused it, or has no such image: it cannot be drawn.
 REFUSED = "refused"
+#: On, but it could not be read just now: the images under it are drawn until it can be.
+FAILING = "failing"
 #: It has no rendering the combined layer draws (Visual or NIR).
 UNAVAILABLE = "unavailable"
 
@@ -63,11 +67,21 @@ class ImageRow:
     tooltip: str
 
 
-def in_view(order: Iterable[CaptureRecord], box: Box | None) -> list[CaptureRecord]:
-    """The captures whose footprints meet ``box`` (WGS84), in the order given."""
+def in_view(
+    order: Iterable[CaptureRecord], box: Box | None, polygon: Sequence[Point] | None = None
+) -> list[CaptureRecord]:
+    """The captures whose footprints meet the view (WGS84), in the order given.
+
+    ``box`` is the view's bounding box in degrees. ``polygon`` is the view itself, where
+    that is known and is not its box: on a rotated map the box reaches past the view's
+    corners, and an image there is not in view.
+    """
     if box is None:
         return []
-    return [record for record in order if footprint_meets_box(record, box)]
+    found = [record for record in order if footprint_meets_box(record, box)]
+    if polygon is None:
+        return found
+    return [record for record in found if footprint_meets_polygon(record, polygon)]
 
 
 def resolution_text(gsd: float | None) -> str:
@@ -82,7 +96,10 @@ def short_title(record: CaptureRecord, length: int = TITLE_LENGTH) -> str:
 
 
 def _state(
-    record: CaptureRecord, stack: StackState | None, refused: Collection[str]
+    record: CaptureRecord,
+    stack: StackState | None,
+    refused: Collection[str],
+    failing: Collection[str] = (),
 ) -> tuple[str, bool]:
     """The row's state, and whether its tick box is ticked."""
     if not set(record.assets).intersection(MOSAIC_ASSETS):
@@ -92,14 +109,26 @@ def _state(
         return REFUSED, shown
     if not shown:
         return (COVERED if stack is not None and stack.covered else OFF), False
+    if record.capture_id in failing:
+        return FAILING, True
     if stack is not None and stack.covered:
         return SHOWN_COVERED, True
     return SHOWN, True
 
 
+def above_words(custom_order: bool, *, several: bool = False) -> str:
+    """What the images over an image are called: newer, unless somebody dragged an order.
+
+    ``several``: said of more than one image at once, in a message, not in a row.
+    """
+    if not custom_order:
+        return "newer images"
+    return "the images above them" if several else "images above"
+
+
 def _words(state: str, custom_order: bool) -> tuple[str, str]:
     """What a row says about its state, short and in full."""
-    above = "images above" if custom_order else "newer images"
+    above = above_words(custom_order)
     return {
         SHOWN: ("", "Drawn in the imagery layer."),
         SHOWN_COVERED: (
@@ -116,6 +145,11 @@ def _words(state: str, custom_order: bool) -> tuple[str, str]:
             "Refused by the server",
             "The server did not give access to this image, so it cannot be drawn.",
         ),
+        FAILING: (
+            "Could not be read; trying again",
+            "The image could not be read just now, so the images under it are drawn. It "
+            "is tried again by itself, at longer and longer intervals.",
+        ),
         UNAVAILABLE: (
             "No Visual or NIR image",
             "The imagery layer cannot draw it; Add imagery layer with Analysis (4-band) "
@@ -129,10 +163,11 @@ def row(
     stack: StackState | None,
     refused: Collection[str] = (),
     *,
+    failing: Collection[str] = (),
     custom_order: bool = False,
 ) -> ImageRow:
     """The row for one image."""
-    state, ticked = _state(record, stack, refused)
+    state, ticked = _state(record, stack, refused, failing)
     short, full = _words(state, custom_order)
     facts = [
         record.date or "undated",
@@ -175,12 +210,19 @@ def rows(
     states: Mapping[str, StackState],
     refused: Collection[str] = (),
     *,
+    failing: Collection[str] = (),
     custom_order: bool = False,
     limit: int = ROW_LIMIT,
 ) -> list[ImageRow]:
     """The rows for the images in view (top first), at most ``limit`` of them."""
     return [
-        row(record, states.get(record.capture_id), refused, custom_order=custom_order)
+        row(
+            record,
+            states.get(record.capture_id),
+            refused,
+            failing=failing,
+            custom_order=custom_order,
+        )
         for record in visible[:limit]
     ]
 

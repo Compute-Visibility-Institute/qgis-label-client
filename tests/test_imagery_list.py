@@ -45,9 +45,54 @@ def test_a_view_inside_a_hole_of_a_footprint_is_not_in_it():
     assert imagerylist.in_view([holed], (-30.9, 9.1, -30.8, 9.2)) == [holed]
 
 
+#: A view turned 45 degrees: the diamond inside VIEW, whose box in degrees is VIEW itself.
+TURNED = [(-29.95, 10.0), (-29.9, 10.05), (-29.95, 10.1), (-30.0, 10.05)]
+
+
+def test_a_turned_view_holds_what_it_shows_not_what_its_box_holds():
+    """On a rotated map the view's box in degrees reaches past its corners."""
+    middle = capture(1, OLD, (-29.96, 10.04, -29.94, 10.06))
+    around = capture(2, OLD, (-30.5, 9.5, -29.5, 10.5))
+    # In corners of the box the diamond does not reach.
+    south_east = capture(3, OLD, (-29.92, 10.0, -29.9, 10.02))
+    north_east = capture(4, OLD, (-29.92, 10.08, -29.9, 10.1))
+    box_only = replace(capture(5, OLD, (-30.0, 10.0, -29.98, 10.02)), rings=(), shape=())
+    order = [middle, around, south_east, north_east, box_only]
+    assert imagerylist.in_view(order, VIEW) == order
+    assert imagerylist.in_view(order, VIEW, TURNED) == [middle, around]
+    assert rules.footprint_meets_polygon(south_east, TURNED) is False
+    # Over the diamond's northern tip, no corner of the image in the view: its sides
+    # pass through the view's, and that is enough.
+    crossing = capture(6, OLD, (-29.97, 10.095, -29.93, 10.2))
+    assert imagerylist.in_view([crossing], VIEW, TURNED) == [crossing]
+    # One corner of an image just inside the view.
+    reaching = capture(7, OLD, (-29.94, 10.0, -29.9, 10.03))
+    assert imagerylist.in_view([reaching], VIEW, TURNED) == [reaching]
+    # The same view as its own box: the answers of the box.
+    square = [(-30.0, 10.0), (-29.9, 10.0), (-29.9, 10.1), (-30.0, 10.1)]
+    assert imagerylist.in_view(order, VIEW, square) == order
+
+
+def test_a_turned_view_inside_a_hole_of_a_footprint_is_not_in_it():
+    outer = [[-31.0, 9.0], [-29.0, 9.0], [-29.0, 11.0], [-31.0, 11.0], [-31.0, 9.0]]
+    hole = [[-30.5, 9.5], [-29.5, 9.5], [-29.5, 10.5], [-30.5, 10.5], [-30.5, 9.5]]
+    holed = capture(1, OLD, geometry={"type": "Polygon", "coordinates": [outer, hole]})
+    assert imagerylist.in_view([holed], VIEW, TURNED) == []
+    # Two parts of one footprint that overlap have pixels where they do, not a hole.
+    parts = [
+        [[[-30.2, 9.8], [-29.93, 9.8], [-29.93, 10.3], [-30.2, 10.3], [-30.2, 9.8]]],
+        [[[-29.97, 9.8], [-29.7, 9.8], [-29.7, 10.3], [-29.97, 10.3], [-29.97, 9.8]]],
+    ]
+    overlapping = capture(2, OLD, geometry={"type": "MultiPolygon", "coordinates": parts})
+    seam = (-29.96, 10.04, -29.94, 10.06)
+    assert imagerylist.in_view([overlapping], seam) == [overlapping]
+    assert imagerylist.in_view([overlapping], seam, TURNED) == [overlapping]
+
+
 def test_an_image_without_a_footprint_is_never_in_view():
     placeless = replace(capture(1, OLD, VIEW), bounds=None, rings=(), shape=())
     assert imagerylist.in_view([placeless], VIEW) == []
+    assert rules.footprint_meets_polygon(placeless, TURNED) is False
 
 
 # --- what each row says ------------------------------------------------------------------
@@ -98,6 +143,26 @@ def test_refused_and_undrawable_images_are_marked():
     row = imagerylist.row(analysis_only, rules.StackState(True, False))
     assert (row.state, row.ticked, row.greyed, row.checkable) == ("unavailable", False, True, False)
     assert "No Visual or NIR image" in row.text
+
+
+def test_an_image_that_could_not_be_read_says_so_while_it_is_tried_again():
+    """It is on, and ticked, but not drawn: the images under it are, until it can be."""
+    failing = named(capture(1, NEW, VIEW))
+    states = states_of([failing])
+    row = imagerylist.rows([failing], states, failing={failing.capture_id})[0]
+    assert (row.state, row.ticked, row.greyed, row.checkable) == ("failing", True, True, True)
+    assert "Could not be read; trying again" in row.text
+    # Turned off, it is simply off: nothing is tried.
+    off = states_of([failing], {failing.capture_id: False})
+    row = imagerylist.rows([failing], off, failing={failing.capture_id})[0]
+    assert row.state == "off"
+
+
+def test_the_images_above_are_named_by_the_order_drawn():
+    assert imagerylist.above_words(False) == "newer images"
+    assert imagerylist.above_words(False, several=True) == "newer images"
+    assert imagerylist.above_words(True) == "images above"
+    assert imagerylist.above_words(True, several=True) == "the images above them"
 
 
 def test_a_row_shortens_a_long_title_and_skips_what_is_not_recorded():

@@ -491,16 +491,19 @@ into QGIS as ordinary raster layers, without downloading whole files.
   layer does by itself -- an image left out that would be drawn, or one drawn that newer
   images cover -- so turning an image off and on again leaves it as it was.
 - **Images in view** lists the catalog images whose footprints meet the map view, in the
-  order the imagery layer draws them, top first. It follows the map once the view stops
-  moving, and holds at most the top 200; zoom in to list the rest. Each row shows the
-  capture date, supplier, ground resolution and title, and says when an image is not
-  drawn: *Covered by newer images* (or *by images above*, in an order you dragged),
-  *Turned off*, *On though covered* (downloaded as you view it), *Refused by the server*,
-  or *No Visual or NIR image* (no tick box: the layer cannot draw it). Rows not drawn
-  are grey.
+  order the imagery layer draws them, top first. The view is what the map shows: on a
+  rotated map, not the corners its bounding box adds. It follows the map once the view
+  stops moving, and holds at most the top 200; zoom in to list the rest. Each row shows
+  the capture date, supplier, ground resolution and title, and says when an image is
+  not drawn: *Covered by newer images* (or *by images above*, in an order you dragged),
+  *Turned off*, *On though covered* (downloaded as you view it), *Could not be read;
+  trying again* (the images under it are drawn meanwhile), *Refused by the server*, or
+  *No Visual or NIR image* (no tick box: the layer cannot draw it). Rows not drawn are
+  grey.
   - **Tick or untick** a row to draw the image or leave it out: the same choice as Show
-    or Hide selected images, saved the same way. A covered image ticked on is downloaded
-    as you view it.
+    or Hide selected images, saved the same way, and like it remembered only where it
+    differs from what the layer does by itself. A covered image ticked on is downloaded
+    as you view it. A click on a tick box does not select the row.
   - **Drag rows** to change the order. The layer draws in that order, and an image is
     covered only by the images above it in that order. The order is saved in the
     project (`imagery_order`, top first). Dropping rows fixes the order of every row in
@@ -508,8 +511,10 @@ into QGIS as ordinary raster layers, without downloading whole files.
     under the lowest of those rows that is newer than it, so it stays under all of them,
     or on top if none is newer. So a new capture still goes on top, and a late-arriving
     older one goes under the newer images you placed.
-  - **Select rows** to select their footprints, and the other way round; **double-click**
-    a row to zoom to its image.
+  - **Select rows** to select their footprints, and the other way round. Only the
+    footprints of the rows listed change: one selected on the map and out of view stays
+    selected. A row you press to drag is selected like any other. **Double-click** a
+    row, off its tick box, to zoom to its image.
 - **Reset to defaults** forgets every image turned on or off and the order dragged: newest
   images on top again, and those wholly under newer ones off and not downloaded. It is
   the way back after Show all images, too.

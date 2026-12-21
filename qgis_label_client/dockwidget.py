@@ -18,10 +18,19 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime, timezone
+from html import escape
 
 from qgis.core import QgsApplication
 from qgis.gui import QgsCollapsibleGroupBox
-from qgis.PyQt.QtCore import QDate, QDateTime, Qt, QTime, QTimer, pyqtSignal
+from qgis.PyQt.QtCore import (
+    QDate,
+    QDateTime,
+    QItemSelectionModel,
+    Qt,
+    QTime,
+    QTimer,
+    pyqtSignal,
+)
 from qgis.PyQt.QtGui import QBrush, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
@@ -41,6 +50,8 @@ from qgis.PyQt.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -63,16 +74,102 @@ IMAGE_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 TICKED_ROLE = int(Qt.ItemDataRole.UserRole) + 3
 
 
+def _plain_tooltip(text: str) -> str:
+    """``text`` as a tooltip Qt shows as written, line by line.
+
+    Qt reads a tooltip that looks like HTML as HTML, and a row's tooltip starts with a
+    title that came from the catalog. Marked up here, with the text itself escaped, it
+    can only be shown as text.
+    """
+    if not text:
+        return ""
+    return "<qt>" + "<br>".join(escape(line) for line in text.split("\n")) + "</qt>"
+
+
 class ImageList(QListWidget):
-    """The "Images in view" list. Rows are dragged within it; it says when one lands."""
+    """The "Images in view" list: rows with tick boxes, dragged within it into an order.
 
-    dropped = pyqtSignal()
+    Two things Qt's own list does not do. It says when a drag of rows is over, however it
+    ended, and whether one is under way. And a click on a row's tick box ticks it without
+    selecting the row: the rows selected are the footprints selected on the map, and
+    ticking an image is not selecting it.
+    """
 
-    def dropEvent(self, event) -> None:  # noqa: N802 - Qt naming
-        super().dropEvent(event)
-        # Told once the drop is wholly done: the controller then refills the list, which
-        # must not happen inside Qt's own handling of the drag.
-        QTimer.singleShot(0, self.dropped.emit)
+    #: A drag of rows is over, dropped or given up; the rows stand as the drag left them.
+    dragEnded = pyqtSignal()
+
+    #: A drag of rows is under way, until :attr:`dragEnded` is emitted. Qt's own
+    #: ``DraggingState`` will not do to tell: the list enters it at the first move of a
+    #: pressed mouse, drag or no drag, and is still in it while a click's tick is reported.
+    dragging = False
+    #: The mouse went down on a tick box and is not up yet.
+    ticking = False
+
+    def startDrag(self, actions) -> None:  # noqa: N802 - Qt naming
+        if self.ticking:
+            return
+        self.dragging = True
+        try:
+            self._run_drag(actions)
+        finally:
+            # Told once Qt's own handling of the mouse is wholly done: the controller
+            # then draws the rows again, which must not happen inside it.
+            QTimer.singleShot(0, self._drag_done)
+
+    def _run_drag(self, actions) -> None:
+        # Qt runs the whole drag in here, events and all, and returns once the rows are
+        # dropped, which moves them, or the drag is given up.
+        super().startDrag(actions)
+
+    def _drag_done(self) -> None:
+        self.dragging = False
+        self.dragEnded.emit()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        self.ticking = self._on_tick_box(event)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        # The second of two quick clicks: Qt sends it here, not to mousePressEvent.
+        self.ticking = self._on_tick_box(event)
+        super().mouseDoubleClickEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        try:
+            super().mouseReleaseEvent(event)
+        finally:
+            self.ticking = False
+
+    def selectionCommand(self, index, event=None):  # noqa: N802
+        if self.ticking and event is not None:
+            return QItemSelectionModel.SelectionFlag.NoUpdate
+        return super().selectionCommand(index, event)
+
+    def _on_tick_box(self, event) -> bool:
+        """Whether a mouse event is the left button on a row's tick box."""
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        # Qt 6 names the position; Qt 5 has only pos().
+        point = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        index = self.indexAt(point)
+        if (
+            not index.isValid()
+            or not index.flags() & Qt.ItemFlag.ItemIsUserCheckable
+            or index.data(Qt.ItemDataRole.CheckStateRole) is None
+        ):
+            return False
+        # Where the row's delegate draws the box, and takes a click as a tick.
+        if hasattr(self, "initViewItemOption"):  # Qt 6
+            option = QStyleOptionViewItem()
+            self.initViewItemOption(option)
+        else:
+            option = self.viewOptions()
+        option.rect = self.visualRect(index)
+        option.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        box = self.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, self
+        )
+        return box.contains(point)
 
 
 def _as_qdatetime(moment: datetime) -> QDateTime:
@@ -236,8 +333,8 @@ class LabelClientDock(QDockWidget):
     imageryImageToggled = pyqtSignal(str, bool)
     #: Rows of "Images in view" dropped in a new order: their capture ids, top first.
     imageryOrderChanged = pyqtSignal(list)
-    #: Rows of "Images in view" selected: their capture ids.
-    imageryRowsSelected = pyqtSignal(list)
+    #: Rows of "Images in view" selected: their capture ids, then those of every row.
+    imageryRowsSelected = pyqtSignal(list, list)
     #: A row of "Images in view" double-clicked: zoom to that image.
     imageryZoomRequested = pyqtSignal(str)
 
@@ -264,8 +361,11 @@ class LabelClientDock(QDockWidget):
         self._imagery_rows: tuple[ImageRow, ...] | None = None
         self._imagery_filling = False
         self._imagery_selecting = False
-        #: Rows the controller sent during a drag, not drawn: the drop asks again.
+        #: Rows or a selection the controller sent during a drag, not drawn: asked for
+        #: again when the drag ends.
         self._imagery_stale = False
+        #: Ticks not yet reported, by capture id: the last of each stands.
+        self._imagery_ticks: dict[str, bool] = {}
         self.setAllowedAreas(
             Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
         )
@@ -596,7 +696,7 @@ class LabelClientDock(QDockWidget):
         self.imagery_list.itemChanged.connect(self._imagery_row_changed)
         self.imagery_list.itemSelectionChanged.connect(self._imagery_rows_selected)
         self.imagery_list.itemDoubleClicked.connect(self._imagery_row_activated)
-        self.imagery_list.dropped.connect(self._imagery_rows_dropped)
+        self.imagery_list.dragEnded.connect(self._imagery_drag_ended)
         layout.addWidget(self.imagery_list)
 
         self.imagery_cache_label = QLabel("", group)
@@ -621,19 +721,23 @@ class LabelClientDock(QDockWidget):
     # --- images in view -------------------------------------------------------
 
     def set_imagery_rows(self, rows: Sequence[ImageRow], note: str) -> None:
-        """Draw the "Images in view" rows, top first. Rows as already drawn are left alone,
-        so a pan that changes nothing keeps the selection and the scroll position."""
+        """Draw the "Images in view" rows, top first.
+
+        Rows as already drawn are left alone, so a pan that changes nothing costs nothing.
+        The same images in the same order are drawn again where they are: a tick changes
+        what its row says and no more, and the selection, the current row and the scroll
+        position stay. Other rows fill the list anew, the rows that were selected and the
+        current one kept where they are still listed.
+        """
         self.imagery_view_label.setText(note)
         drawn = tuple(rows)
         if drawn == self._imagery_rows:
             return
-        if self.imagery_list.state() == QAbstractItemView.State.DraggingState:
-            # A catalog or a refusal can land while a row is being dragged; refilling
-            # would pull rows from under the drag. The drop asks for fresh rows.
-            self._imagery_rows = None
+        if self.imagery_list.dragging:
+            # A catalog or a refusal can land while rows are being dragged; drawing them
+            # would pull rows from under the drag. Asked for again when it ends.
             self._imagery_stale = True
             return
-        selected = set(self.selected_imagery_rows())
         # The text colour at half strength: grey on a light theme and on a dark one alike,
         # where a palette's own "disabled" colour may be the same as its text colour.
         colour = self.imagery_list.palette().color(QPalette.ColorRole.Text)
@@ -641,26 +745,47 @@ class LabelClientDock(QDockWidget):
         greyed = QBrush(colour)
         self._imagery_filling = True
         try:
-            self.imagery_list.clear()
-            for row in drawn:
-                item = QListWidgetItem(row.text, self.imagery_list)
-                item.setData(IMAGE_ROLE, row.capture_id)
-                item.setData(TICKED_ROLE, row.ticked)
-                item.setToolTip(row.tooltip)
-                if row.checkable:
-                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    item.setCheckState(
-                        Qt.CheckState.Checked if row.ticked else Qt.CheckState.Unchecked
+            if self.imagery_row_ids() == [row.capture_id for row in drawn]:
+                for index, row in enumerate(drawn):
+                    self._draw_imagery_row(self.imagery_list.item(index), row, greyed)
+            else:
+                selected = set(self.selected_imagery_rows())
+                current = self.imagery_list.currentItem()
+                current_id = current.data(IMAGE_ROLE) if current is not None else None
+                keep = None
+                self.imagery_list.clear()
+                for row in drawn:
+                    item = QListWidgetItem(row.text, self.imagery_list)
+                    self._draw_imagery_row(item, row, greyed)
+                    if row.capture_id in selected:
+                        item.setSelected(True)
+                    if row.capture_id == current_id:
+                        keep = item
+                if keep is not None:
+                    self.imagery_list.setCurrentItem(
+                        keep, QItemSelectionModel.SelectionFlag.NoUpdate
                     )
-                else:
-                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
-                if row.greyed:
-                    item.setForeground(greyed)
-                if row.capture_id in selected:
-                    item.setSelected(True)
             self._imagery_rows = drawn
         finally:
             self._imagery_filling = False
+
+    @staticmethod
+    def _draw_imagery_row(item: QListWidgetItem, row: ImageRow, greyed: QBrush) -> None:
+        item.setText(row.text)
+        item.setData(IMAGE_ROLE, row.capture_id)
+        item.setData(TICKED_ROLE, row.ticked)
+        item.setToolTip(_plain_tooltip(row.tooltip))
+        if row.checkable:
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if row.ticked else Qt.CheckState.Unchecked)
+        else:
+            # No check state at all: Qt then draws no box.
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+            item.setData(Qt.ItemDataRole.CheckStateRole, None)
+        if row.greyed:
+            item.setForeground(greyed)
+        else:
+            item.setData(Qt.ItemDataRole.ForegroundRole, None)
 
     def imagery_row_ids(self) -> list[str]:
         """The capture ids of the rows, top first, as they stand in the list."""
@@ -674,6 +799,10 @@ class LabelClientDock(QDockWidget):
 
     def select_imagery_rows(self, capture_ids: Iterable[str]) -> None:
         """Select these rows, as the footprints selected on the map; reported to nobody."""
+        if self.imagery_list.dragging:
+            # Not under a drag, which carries the rows selected: asked again when it ends.
+            self._imagery_stale = True
+            return
         wanted = set(capture_ids)
         self._imagery_selecting = True
         try:
@@ -699,28 +828,41 @@ class LabelClientDock(QDockWidget):
             item.setData(TICKED_ROLE, ticked)
         finally:
             self._imagery_filling = False
-        self.imageryImageToggled.emit(str(capture_id), ticked)
+        # Reported once Qt is done with the click that made it. The controller answers
+        # with the rows to draw, and Qt is still inside its handling of the mouse here:
+        # it goes on to use the row clicked, and to end the state a row drawn under it
+        # would be judged by.
+        self._imagery_ticks[str(capture_id)] = ticked
+        QTimer.singleShot(0, self._imagery_report_ticks)
+
+    def _imagery_report_ticks(self) -> None:
+        ticks, self._imagery_ticks = self._imagery_ticks, {}
+        for capture_id, ticked in ticks.items():
+            self.imageryImageToggled.emit(capture_id, ticked)
 
     def _imagery_rows_selected(self) -> None:
         if self._imagery_filling or self._imagery_selecting:
             return
-        self.imageryRowsSelected.emit(self.selected_imagery_rows())
+        self.imageryRowsSelected.emit(self.selected_imagery_rows(), self.imagery_row_ids())
 
     def _imagery_row_activated(self, item: QListWidgetItem) -> None:
         capture_id = item.data(IMAGE_ROLE)
-        if capture_id:
+        # Two quick ticks of a tick box are two ticks, not a wish to go anywhere.
+        if capture_id and not self.imagery_list.ticking:
             self.imageryZoomRequested.emit(str(capture_id))
 
-    def _imagery_rows_dropped(self) -> None:
+    def _imagery_drag_ended(self) -> None:
+        """A drag of rows is over: dropped, which moved them, or given up."""
         order = self.imagery_row_ids()
         before = [row.capture_id for row in self._imagery_rows or ()]
         stale, self._imagery_stale = self._imagery_stale, False
-        # Whatever the controller answers, the rows now differ from those last drawn.
+        if order == before and not stale:
+            return
+        # Whatever the controller answers is drawn: the rows now differ from those last
+        # drawn, or rows it sent during the drag were held back. It draws the rows again
+        # for an order that changed nothing, too.
         self._imagery_rows = None
-        if order != before or stale:
-            # Rows left stale during the drag are refreshed by this too, even if no order
-            # changed: the controller draws the rows again either way.
-            self.imageryOrderChanged.emit(order)
+        self.imageryOrderChanged.emit(order)
 
     def _build_reference_group(self, parent: QWidget) -> QWidget:
         group = _collapsible("Advanced reference layers", parent, collapsed=True)

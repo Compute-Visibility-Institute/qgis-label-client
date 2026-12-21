@@ -916,7 +916,57 @@ def footprint_meets_box(record: CaptureRecord, box: Box) -> bool:
     if any(_enters(a, b, box) for ring in shape for a, b in pairwise(ring)):
         return True
     middle = ((west + east) / 2, (south + north) / 2)
-    return sum(_contains(ring, *middle) for ring in shape) % 2 == 1
+    return any(_inside(polygon, *middle) for polygon in _polygons(record))
+
+
+def _polygons(record: CaptureRecord) -> tuple[Sequence[Ring], ...]:
+    """The footprint polygon by polygon: with its holes when they are known
+    (:attr:`CaptureRecord.polygons`), else each outer ring by itself."""
+    if record.shape:
+        return record.polygons
+    return tuple((ring,) for ring in record.rings)
+
+
+def _cross(a: Point, b: Point, c: Point, d: Point) -> bool:
+    """Whether the segments ``a``-``b`` and ``c``-``d`` pass through each other."""
+
+    def turn(o: Point, p: Point, q: Point) -> float:
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+
+    return (turn(c, d, a) > 0) != (turn(c, d, b) > 0) and (turn(a, b, c) > 0) != (turn(a, b, d) > 0)
+
+
+def footprint_meets_polygon(record: CaptureRecord, polygon: Sequence[Point]) -> bool:
+    """Whether the capture's footprint meets ``polygon``, one ring in WGS84.
+
+    For a map view that is not a box in degrees: a rotated map, or a projection whose
+    view bends once it is expressed in degrees. A footprint known only by its box is that
+    box. They meet when an edge of one passes through an edge of the other; with none
+    doing so, when one lies wholly inside the other.
+    """
+    ring = tuple(polygon)
+    if len(ring) < 3 or record.bounds is None:
+        return False
+    if ring[0] != ring[-1]:
+        ring = (*ring, ring[0])
+    lons, lats = [lon for lon, _lat in ring], [lat for _lon, lat in ring]
+    if not _meet(record.bounds, (min(lons), min(lats), max(lons), max(lats))):
+        return False
+    polygons = _polygons(record)
+    if not polygons:
+        west, south, east, north = record.bounds
+        box = ((west, south), (east, south), (east, north), (west, north), (west, south))
+        polygons = ((box,),)
+    for own in polygons:
+        for part in own:
+            for a, b in pairwise(part):
+                if any(_cross(a, b, c, d) for c, d in pairwise(ring)):
+                    return True
+    # No edge passes through another: the view inside the footprint (and not in a hole
+    # of it), the footprint inside the view, or the two apart.
+    if any(_inside(own, *ring[0]) for own in polygons):
+        return True
+    return any(_contains(ring, *own[0][0]) for own in polygons if own and own[0])
 
 
 @dataclass(frozen=True)
