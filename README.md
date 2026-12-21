@@ -448,31 +448,48 @@ into QGIS as ordinary raster layers, without downloading whole files.
   fetched tile by tile for the view, from about 1:550,000 inwards (as in the web
   viewer). Newer images draw on top, whatever their resolution; between images taken at
   the same instant the finer one is on top, then the capture id decides. A label drawn
-  over it defaults its valid-from date to the image under the middle of the view.
+  over it defaults its valid-from date to the image drawn at the middle of the view: the
+  topmost one whose footprint holds that point, not one with a hole there.
 - **An image wholly under newer images starts off**, and nothing of it is downloaded:
   its outline is grey, like an image you left out. The rule is the web viewer's
   (labeling-platform#104):
   - only a *pixel outline* covers. The capture's STAC properties say which geometry is
-    one: a `cvi:footprint` record, which ingest writes on reading a Maxar delivery's
-    `PIXEL_SHAPE`, unless `cvi:footprint_is_valid_pixel_outline` is `false` beside it.
-    (That flag set to `true` would count by itself; today the platform only ever writes
-    `false`.) An image known only by its georeferenced box -- a lone GeoTIFF, marked
-    `false`, whose corners may be empty -- never covers, though it can be covered. A
-    server that says neither is read as boxes, so nothing starts off;
-  - only images that are drawn cover: on, with that rendering, and not refused. Turning
-    off the image that covered another brings that one back;
-  - a gap of up to 0.25 m between covering outlines counts as rounding.
+    one: `cvi:footprint_is_valid_pixel_outline` set to `true`, which the platform writes
+    on an outline it traced from the pixels; or a `cvi:footprint` record with no such
+    flag beside it, which ingest writes on reading a Maxar delivery's `PIXEL_SHAPE`. An
+    image known only by its georeferenced box -- a lone GeoTIFF, marked `false` since the
+    platform first took one, whose corners may be empty -- never covers, though it can be
+    covered. A server that says neither is read as boxes, so nothing starts off;
+  - only images that are drawn cover: on, with that rendering, not refused, and not
+    failing. When storage or the server fails an image, or GDAL cannot read it, the
+    images under it are drawn until it can be drawn again: it is tried again after half
+    a minute, then at longer and longer intervals up to 15 minutes, and at the next
+    sign-in. Turning off the image that covered another brings that one back;
+  - each covering outline reaches 0.25 m beyond itself, for rounding: an image's edge
+    may stand that far outside the outline over it, and a seam between two outlines over
+    it is closed up to 0.5 m;
+  - a covering outline counts only where its pixels are sure to be. A stored outline has
+    only the image's corners, and a long edge drawn straight between them in degrees lies
+    off the pixels' own edge: about 4 m at the middle of 15 km east-west at 41°N, 2 cm
+    over a kilometre. A band that wide along each long edge does not count. An edge that
+    another outline has too, corner for corner, loses nothing: two tiles of one delivery
+    cover what lies across the edge they share, and an image retaken over the same area
+    is covered by the newer one. Here the plugin is stricter than the web viewer, which
+    leaves no such band; an outline the platform traced from the pixels has a corner
+    every few tens of metres and is read the same by both.
 
   Where one image's outline holds a whole tile, the images under it are not read for
-  that tile either, unless that image cannot be opened or read. The tile has to lie
-  2 m inside the outline, and further inside a large one: a stored outline has only the
-  image's corners, and a long edge drawn straight between them in degrees lies off the
-  pixels' own edge (about 4 m at the middle of 15 km east-west at 41°N).
+  that tile either, unless that image cannot be opened or read, or leaves any of the
+  tile clear. The tile has to lie 2 m inside the outline, and further inside a large
+  one, by the same measure as the band above.
 - **Hide selected images** leaves the selected footprints' images out of that layer (their
   outlines turn grey). **Show selected images** draws them, even one under newer images,
   which is then downloaded as you view it, as before. **Show all images** draws every
-  image, those under newer images too. These choices are saved in the project and kept
-  when the catalog is read again; a new project starts from the defaults.
+  image, those under newer images too, and says how many of those it turned on. These
+  choices are saved in the project and kept when the catalog is read again; a new project
+  starts from the defaults. A choice is remembered only where it differs from what the
+  layer does by itself -- an image left out that would be drawn, or one drawn that newer
+  images cover -- so turning an image off and on again leaves it as it was.
 - **Images in view** lists the catalog images whose footprints meet the map view, in the
   order the imagery layer draws them, top first. It follows the map once the view stops
   moving, and holds at most the top 200; zoom in to list the rest. Each row shows the

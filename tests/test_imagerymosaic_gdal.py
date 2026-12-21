@@ -19,10 +19,11 @@ TILE = (16, 30000, 30000)
 RED, BLUE = (200, 30, 30), (30, 30, 200)
 
 
-def _solid(name: str, colour, size: int = 64) -> str:
-    """A flat-coloured raster in memory, a little larger than the tile."""
+def _solid(name: str, colour, size: int = 64, pad: float = 0.25) -> str:
+    """A flat-coloured raster in memory: larger than the tile by ``pad`` of its width on
+    every side, or, with a negative ``pad``, stopping that far short of its edges."""
     minx, _miny, maxx, maxy = rules.tile_bounds_3857(*TILE)
-    pad = (maxx - minx) / 4
+    pad = (maxx - minx) * pad
     path = f"/vsimem/cover-test-{name}.tif"
     dataset = gdal.GetDriverByName("GTiff").Create(path, size, size, 3, gdal.GDT_Byte)
     width = (maxx - minx + 2 * pad) / size
@@ -49,15 +50,17 @@ def _cut_short(path: str) -> str:
     return cut
 
 
-def _centre(png: bytes) -> tuple[int, ...]:
+def _pixel(png: bytes, x: int, y: int, bands=(1, 2, 3)) -> tuple[int, ...]:
     gdal.FileFromMemBuffer("/vsimem/cover-test-out.png", png)
     try:
         dataset = gdal.Open("/vsimem/cover-test-out.png")
-        return tuple(
-            dataset.GetRasterBand(band).ReadRaster(128, 128, 1, 1)[0] for band in (1, 2, 3)
-        )
+        return tuple(dataset.GetRasterBand(band).ReadRaster(x, y, 1, 1)[0] for band in bands)
     finally:
         gdal.Unlink("/vsimem/cover-test-out.png")
+
+
+def _centre(png: bytes) -> tuple[int, ...]:
+    return _pixel(png, 128, 128)
 
 
 @pytest.fixture
@@ -112,3 +115,40 @@ def test_when_the_cover_opens_but_cannot_be_read_what_it_hid_is_drawn(exceptions
     finally:
         (gdal.UseExceptions if were_on else gdal.DontUseExceptions)()
     assert _centre(png) == RED
+
+
+def test_when_the_cover_leaves_part_of_the_tile_clear_what_it_hid_is_drawn(opened):
+    """An outline can say an image fills a tile that its pixels stop short of: at zoom 12
+    a pixel of the tile is 40 m, and the room left around a tile is a few metres."""
+    under = _solid("under", RED)
+    short = _solid("short", BLUE, pad=-0.1)
+    bounds = rules.tile_bounds_3857(*TILE)
+    png = imagerymosaic.render([under, short], bounds, cover=1, hidden={0})
+    # The older image shows along the edge the newer one does not reach, and nowhere else.
+    assert _pixel(png, 2, 128) == RED
+    assert _pixel(png, 2, 128, bands=(4,)) == (255,)
+    assert _centre(png) == BLUE
+    assert opened == [short, under, short]
+    # A cover that fills the tile is still the only image opened.
+    opened.clear()
+    imagerymosaic.render([under, _solid("over", BLUE)], bounds, cover=1, hidden={0})
+    assert [path for path in opened if path == under] == []
+
+
+def test_the_sources_that_could_not_be_drawn_are_named():
+    under, over = _solid("under", RED), _solid("over", BLUE)
+    missing = "/vsimem/cover-test-missing.tif"
+    bounds = rules.tile_bounds_3857(*TILE)
+    failed: list[int] = []
+    assert imagerymosaic.render([under, over], bounds, cover=1, hidden={0}, failed=failed)
+    assert failed == []
+    # The image that hid the other does not open: named once, though it was tried twice.
+    png = imagerymosaic.render([under, missing], bounds, cover=1, hidden={0}, failed=failed)
+    assert _centre(png) == RED and failed == [1]
+    # Any image that does not open is named, whether or not it hid anything.
+    failed.clear()
+    png = imagerymosaic.render([missing, over], bounds, failed=failed)
+    assert _centre(png) == BLUE and failed == [0]
+    failed.clear()
+    assert imagerymosaic.render([missing], bounds, failed=failed) is None
+    assert failed == [0]

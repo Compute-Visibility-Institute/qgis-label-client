@@ -173,10 +173,32 @@ def test_a_long_edge_stored_straight_in_degrees_drifts_from_the_pixels_edge():
     # 35 m off on the grid's central meridian, and is further off away from it.
     slanted = [[112.0, 41.0], [112.0 + 10_000 * _EAST_METRE, 41.0 + 100_000 / 111_320]]
     assert 35.0 < rules.outline_drift_m([slanted]) < 50.0
-    # Straight north-south, only the grid bows it: 16 m was measured over 100 km there.
+    # Straight north-south, only the grid bows it, and more the further the edge is from
+    # the grid's central meridian: over 100 km, 2.6 m was measured at 112 E, one degree
+    # from it, and 7.7 m at the zone's edge. The answer has to hold anywhere in a zone.
     north_south = [(112.0, 41.0), (112.0, 41.0 + 100_000 / 111_320)]
-    assert 0.0 < rules.outline_drift_m([north_south]) < 20.0
+    assert 7.7 < rules.outline_drift_m([north_south]) < 10.0
     assert rules.outline_drift_m(()) == 0.0
+
+
+def test_only_long_edges_are_taken_to_lie_off_the_pixels_edge():
+    wide = capture(1, NEW, (112.0, 41.0, 112.0 + 15_000 * _EAST_METRE, 41.05))
+    edges = rules.drifting_edges(wide.shape)
+    # The south and north edges, 3.8 m; the sides run north-south and bow centimetres.
+    long = sorted(drift for _a, _b, drift in edges if drift > 1.0)
+    assert long == pytest.approx([3.83, 3.84], abs=0.02)
+    assert all(drift >= rules.DRIFT_IGNORED_M for _a, _b, drift in edges)
+    assert max(drift for _a, _b, drift in edges) == pytest.approx(wide.drift)
+    # A kilometre: under two centimetres, east-west; nothing to speak of north-south.
+    small = capture(2, NEW, (112.0, 41.0, 112.0 + 1_000 * _EAST_METRE, 41.005))
+    assert [round(drift, 3) for _a, _b, drift in rules.drifting_edges(small.shape)] == [
+        0.017,
+        0.017,
+    ]
+    # An outline traced from the pixels has a corner every few tens of metres: none.
+    step = 50 * _EAST_METRE
+    traced = [(112.0 + step * i, 41.0) for i in range(100)]
+    assert rules.drifting_edges([traced]) == []
 
 
 def test_a_wide_outline_needs_more_room_around_a_tile_than_a_small_one():
@@ -207,6 +229,55 @@ def test_a_tile_inside_a_box_or_a_hole_reads_everything():
     hole = [[-29.97, 10.03], [-29.93, 10.03], [-29.93, 10.07], [-29.97, 10.07], [-29.97, 10.03]]
     holed = capture(3, NEW, geometry={"type": "Polygon", "coordinates": [outer, hole]})
     assert rules.MosaicIndex((old, holed)).tile(TILE, "visual").hidden == frozenset()
+
+
+def _two_parts(first, second) -> dict:
+    """An outline of two rectangles, as a MultiPolygon."""
+
+    def ring(box):
+        west, south, east, north = box
+        return [[west, south], [east, south], [east, north], [west, north], [west, south]]
+
+    return {"type": "MultiPolygon", "coordinates": [[ring(first)], [ring(second)]]}
+
+
+def test_a_tile_where_two_parts_of_an_outline_overlap_is_inside_it():
+    """Rings of two polygons counted together would read their overlap as a hole."""
+    old = capture(1, OLD, AROUND, outline=False)
+    # TILE lies in the overlap, and wholly inside each part.
+    parts = _two_parts((-30.0, 9.95, -29.93, 10.1), (-29.97, 9.96, -29.9, 10.11))
+    new = capture(2, NEW, geometry=parts)
+    assert new.parts == (1, 1) and len(new.polygons) == 2
+    assert rules.MosaicIndex((old, new)).tile(TILE, "visual").hidden == frozenset({0})
+    # A hole belongs to its own polygon: a tile in it is still outside.
+    outer = [[-30.0, 9.95], [-29.9, 9.95], [-29.9, 10.1], [-30.0, 10.1], [-30.0, 9.95]]
+    hole = [[-29.97, 10.03], [-29.93, 10.03], [-29.93, 10.07], [-29.97, 10.07], [-29.97, 10.03]]
+    elsewhere = [[-29.8, 9.95], [-29.7, 9.95], [-29.7, 10.1], [-29.8, 10.1], [-29.8, 9.95]]
+    holed = capture(
+        3, NEW, geometry={"type": "MultiPolygon", "coordinates": [[outer, hole], [elsewhere]]}
+    )
+    assert holed.parts == (2, 1)
+    assert [len(polygon) for polygon in holed.polygons] == [2, 1]
+    assert rules.MosaicIndex((old, holed)).tile(TILE, "visual").hidden == frozenset()
+
+
+def test_the_image_at_a_point_is_not_one_with_a_hole_there():
+    """A label's date comes from the image drawn at the middle of the view."""
+    old = capture(1, OLD, AROUND)
+    outer = [[-30.0, 9.95], [-29.9, 9.95], [-29.9, 10.1], [-30.0, 10.1], [-30.0, 9.95]]
+    hole = [[-29.97, 10.03], [-29.93, 10.03], [-29.93, 10.07], [-29.97, 10.07], [-29.97, 10.03]]
+    holed = capture(2, NEW, geometry={"type": "Polygon", "coordinates": [outer, hole]})
+    index = rules.MosaicIndex((old, holed))
+    assert index.at(-29.99, 10.0, "visual") == holed
+    # In the hole the newer image has no pixels: the older one shows, and gives the date.
+    assert index.at(-29.95, 10.05, "visual") == old
+    # Where two parts of an outline overlap, the image is there.
+    parts = _two_parts((-30.0, 9.95, -29.93, 10.1), (-29.97, 9.96, -29.9, 10.11))
+    index = rules.MosaicIndex((old, capture(3, NEW, geometry=parts)))
+    assert index.at(-29.95, 10.05, "visual").capture_id == capture(3, NEW, AREA).capture_id
+    # A box counts everywhere in its box: nothing says where its corners are empty.
+    box = capture(4, NEW, AREA, outline=False)
+    assert rules.MosaicIndex((old, box)).at(-29.999, 10.001, "visual") == box
 
 
 def test_an_image_somebody_turned_on_is_read_even_under_a_newer_outline():

@@ -14,20 +14,42 @@ most recent entries into `metadata.txt` at release time.
   (4-band)* layers added together are stacked the same way, the newest on top.
 - **Imagery: an image wholly under newer images starts off** in the combined layer, and
   nothing of it is downloaded; its outline is grey. Only a geometry the platform
-  records as a pixel outline covers (a `cvi:footprint` record from a Maxar
-  `PIXEL_SHAPE`, not marked `cvi:footprint_is_valid_pixel_outline: false`); a lone
-  GeoTIFF's box never does. A gap of up to 0.25 m between covering outlines counts as
-  rounding. Where one image's outline holds a whole tile, the images under it are not
-  read for that tile either. The same rule as the web viewer.
+  records as a pixel outline covers (marked `cvi:footprint_is_valid_pixel_outline: true`,
+  or a `cvi:footprint` record from a Maxar `PIXEL_SHAPE` with no such flag); a lone
+  GeoTIFF's box, marked `false`, never does. Each covering outline reaches 0.25 m beyond
+  itself for rounding, so a seam between two of them is closed up to 0.5 m. Where one
+  image's outline holds a whole tile, the images under it are not read for that tile
+  either, unless that image leaves any of the tile clear. The web viewer's rule, with
+  one addition: a band along each long edge of a covering outline does not count (about
+  4 m at the middle of 15 km east-west at 41°N), because a stored edge is straight in
+  degrees and the pixels' own is not, unless another outline has the very same edge.
+- **Imagery: an image that cannot be drawn hides nothing.** When storage or the server
+  fails an image, or GDAL cannot read it, the images under it are drawn. It is tried
+  again after half a minute, then at longer intervals up to 15 minutes, and at the next
+  sign-in.
 - **Show selected images** draws the selected footprints' images, even under newer
-  images; **Show all images** now includes those too. Choices are saved in the project,
-  and the new **Reset to defaults** forgets them all.
+  images; **Show all images** now includes those too, and says how many it turned on.
+  Choices are saved in the project, and the new **Reset to defaults** forgets them all.
+  A choice is remembered only where it differs from what the layer does by itself, so
+  turning an image off and on again leaves it as it was.
 
 ### Fixed
 
 - **Imagery: another project's hidden images.** Opening a project in the same session
   no longer shows imagery tiles drawn for the project open before it, with that
-  project's images hidden or shown.
+  project's images hidden or shown. A new project no longer starts with the last one's
+  hidden images either.
+- **Imagery: hidden images kept when the plugin is loaded into an open project.**
+  Enabling, upgrading or reloading the plugin with a project open ignored the images
+  hidden in it, and the next image hidden replaced the saved list. They are read now.
+- **Imagery: an image the combined layer failed to open is tried again**, after a wait
+  and at the next sign-in. Before, GDAL was told to forget a failed open only when the
+  project also held a single-image layer.
+- **Imagery: a label's default date over a hole.** Over the combined layer, the date no
+  longer comes from an image whose footprint has a hole at the middle of the view.
+- **Imagery footprints: "only the newest N were loaded"** is now said only when the
+  catalog has more pages than are read, not when an image was added while it was read;
+  then the catalog is read again, so the new image is not missed.
 
 ### Added
 

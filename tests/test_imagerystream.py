@@ -203,24 +203,49 @@ def combined(monkeypatch):
     instance = imagerystream.ImageryStreaming(plugin)
     instance._cover_factory = lambda: boxes_cover
     instance._service = SimpleNamespace(check_open=lambda: None)
-    instance._proxy = SimpleNamespace(port=8123, token="tok")
+    instance._proxy = SimpleNamespace(port=8123, token="tok", prefix="http://127.0.0.1:8123/tok/")
     read: list[str] = []
+    #: Capture ids of images GDAL cannot draw, for a test to fill.
+    broken: set[str] = set()
 
-    def render(sources, _bounds, *, cover=None, hidden=()):
-        # What GDAL would open, given that the image hiding the others opens.
-        read.extend(
-            rules.parse_source(source).capture_id
-            for index, source in enumerate(sources)
-            if index not in hidden
-        )
-        return b"PNG"
+    def render(sources, _bounds, *, cover=None, hidden=(), failed=None):
+        # What GDAL would open. As in the real one, the image hiding the others must
+        # itself be drawn, or the tile is drawn from every source.
+        ids = [rules.parse_source(source).capture_id for source in sources]
+        skipped = set(hidden) if cover is not None and ids[cover] not in broken else set()
+        drew = False
+        for index, capture_id in enumerate(ids):
+            if index in skipped:
+                continue
+            if capture_id in broken:
+                if failed is not None:
+                    failed.append(index)
+                continue
+            read.append(capture_id)
+            drew = True
+        return b"PNG" if drew else None
 
     monkeypatch.setattr(imagerystream.imagerymosaic, "render", render)
     monkeypatch.setattr(imagerystream.imagerymosaic, "empty_tile", lambda: b"EMPTY")
     instance._records = (COVERED, COVER)
     instance._rebuild_index()
     return SimpleNamespace(
-        streaming=instance, read=read, messages=messages, project=project, plugin=plugin
+        streaming=instance,
+        read=read,
+        broken=broken,
+        messages=messages,
+        project=project,
+        plugin=plugin,
+    )
+
+
+def _sign_in(streaming) -> None:
+    streaming._identity = imagerystream._Identity(
+        base_url="https://api.example",
+        authcfg="cfg",
+        account="somebody@example.org",
+        signed_urls_path="/v1/signed-urls",
+        catalog_path="/v1/imagery/catalog",
     )
 
 
@@ -275,11 +300,222 @@ def test_a_choice_survives_a_new_catalog_and_a_reopened_project(combined):
     again._records = (COVERED, COVER)
     again._load_choices()
     assert COVERED.capture_id not in again._index.hidden
-    # Hidden again, it stays hidden even once nothing covers it.
+    # Turned off again, it is as it was before anybody chose: off while the newer image
+    # covers it, and back once nothing does.
     again.hide_images([COVERED.capture_id])
+    assert again._hidden == set() and again._shown == set()
+    assert again._covered == {COVERED.capture_id}
     again._records = (COVERED,)
     again._rebuild_index()
+    assert COVERED.capture_id not in again._index.hidden
+    # Turned off while nothing covers it, it stays off whatever comes to cover it.
+    again.hide_images([COVERED.capture_id])
+    assert again._hidden == {COVERED.capture_id}
+    again._records = (COVERED, COVER)
+    again._rebuild_index()
     assert COVERED.capture_id in again._index.hidden
+    # Off because somebody said so, not because it is covered.
+    assert again._covered == frozenset()
+
+
+def test_an_image_turned_off_and_on_again_is_as_it_was(combined):
+    """No choice is left behind: it would keep the image on, and downloaded, under
+    whatever comes to cover it later."""
+    streaming = combined.streaming
+    streaming.hide_images([COVER.capture_id])
+    assert streaming._hidden == {COVER.capture_id}
+    streaming.show_images([COVER.capture_id])
+    assert streaming._hidden == set() and streaming._shown == set()
+    assert streaming._index.chosen == frozenset()
+    assert "under newer images" not in combined.messages[-1]
+    scope = imagerystream._PROJECT_SCOPE
+    assert combined.project.entries[(scope, imagerystream._SHOWN_KEY)] == ""
+    assert combined.project.entries[(scope, imagerystream._HIDDEN_KEY)] == ""
+
+
+def test_images_turned_on_together_count_the_one_now_under_the_other(combined):
+    streaming = combined.streaming
+    streaming.hide_images([COVER.capture_id, COVERED.capture_id])
+    # With the newer image off nothing covers the older one: both are remembered.
+    assert streaming._hidden == {COVER.capture_id, COVERED.capture_id}
+    streaming.show_images([COVER.capture_id, COVERED.capture_id])
+    assert streaming._hidden == set() and streaming._shown == {COVERED.capture_id}
+    assert "1 of them are under newer images" in combined.messages[-1]
+
+
+def test_show_all_after_hiding_the_image_on_top_says_what_it_turned_on(combined):
+    """Bringing the newer image back puts the older one under it again: it is on by
+    Show all, downloaded as viewed, and the message says so and how to undo it."""
+    streaming = combined.streaming
+    streaming.hide_images([COVER.capture_id])
+    assert streaming._covered == frozenset()
+    streaming.show_all()
+    assert "1 brought back" in combined.messages[-1]
+    assert "1 image(s) under newer images" in combined.messages[-1]
+    assert "Reset to defaults" in combined.messages[-1]
+    # Only the image that would otherwise be off is remembered, and read under the other.
+    assert streaming._shown == {COVERED.capture_id}
+    assert streaming._index.chosen == {COVERED.capture_id}
+    scope = imagerystream._PROJECT_SCOPE
+    assert combined.project.entries[(scope, imagerystream._SHOWN_KEY)] == COVERED.capture_id
+
+
+def test_show_all_with_nothing_covered_remembers_nothing(combined):
+    streaming = combined.streaming
+    streaming._records = (COVER,)
+    streaming._rebuild_index()
+    streaming.show_all()
+    assert streaming._shown == set()
+    assert "under newer images" not in combined.messages[-1]
+
+
+def test_show_all_before_the_catalog_is_known_loads_it_first(combined):
+    """Which images are under newer ones is not known without the catalog."""
+    streaming = combined.streaming
+    _sign_in(streaming)
+    streaming._records = None
+    streaming._rebuild_index()
+    loaded: list = []
+
+    def load(then=None, **_kwargs):
+        loaded.append(then)
+        streaming._records = (COVERED, COVER)
+        then()
+
+    streaming._load_catalog = load
+    streaming.show_all()
+    assert len(loaded) == 1
+    assert streaming._shown == {COVERED.capture_id}
+    assert "1 image(s) under newer images" in combined.messages[-1]
+
+
+def test_the_images_that_start_off_do_not_count_those_somebody_left_out_or_was_refused(combined):
+    streaming = combined.streaming
+    assert streaming._covered == {COVERED.capture_id}
+    # Left out by somebody while nothing covered it, then covered: off by that choice.
+    streaming._hidden = {COVERED.capture_id}
+    streaming._rebuild_index()
+    assert streaming._covered == frozenset() and streaming._covered_text() == ""
+    streaming._hidden = set()
+    streaming._refused = {COVERED.capture_id}
+    streaming._rebuild_index()
+    assert streaming._covered == frozenset()
+
+
+# --- an image that cannot be drawn ----------------------------------------------------------
+
+
+def _relay_to(streaming) -> None:
+    """Deliver what a tile reports straight away, as the queued signal would later."""
+    streaming._relay = SimpleNamespace(undrawn=SimpleNamespace(emit=streaming._on_undrawn))
+
+
+def test_an_image_that_cannot_be_drawn_hides_nothing_until_it_can_be(combined, monkeypatch):
+    streaming = combined.streaming
+    _sign_in(streaming)
+    _relay_to(streaming)
+    forgotten: list[str] = []
+    monkeypatch.setattr(
+        imagerystream, "_forget_gdal", lambda prefix, **_kwargs: forgotten.append(prefix)
+    )
+    combined.broken.add(COVER.capture_id)
+    _draw_tiles(streaming)
+    # Storage failed the newer image: nothing was drawn, and the tiles said so.
+    assert combined.read == []
+    assert streaming._failing == {COVER.capture_id}
+    assert streaming._rebuild_scheduled and streaming._retry_scheduled
+    generation = streaming._generation
+    streaming._rebuild_changed()
+    # The older image is drawn where the newer one would have been.
+    assert COVERED.capture_id not in streaming._index.hidden
+    assert streaming._covered == frozenset()
+    assert streaming._generation > generation
+    _draw_tiles(streaming)
+    assert set(combined.read) == {COVERED.capture_id}
+    # Later it is tried again: GDAL forgets the failed open, and it hides again.
+    combined.broken.clear()
+    combined.read.clear()
+    generation = streaming._generation
+    streaming._retry_failing()
+    assert forgotten == ["http://127.0.0.1:8123/tok/"]
+    assert streaming._failing == frozenset() and not streaming._retry_scheduled
+    assert streaming._generation > generation
+    assert streaming._covered == {COVERED.capture_id}
+    _draw_tiles(streaming)
+    assert set(combined.read) == {COVER.capture_id}
+
+
+def test_an_image_that_stays_broken_is_retried_less_and_less_often(combined):
+    streaming = combined.streaming
+    _sign_in(streaming)
+    first = streaming._retry_delay_ms
+    assert first == imagerystream._RETRY_DELAY_MS
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._retry_delay_ms == 2 * first
+    # A second report of the same image changes nothing and schedules nothing more.
+    streaming._rebuild_scheduled = False
+    streaming._on_undrawn(COVER.capture_id)
+    assert not streaming._rebuild_scheduled and streaming._retry_delay_ms == 2 * first
+    for _ in range(12):
+        streaming._retry_failing()
+        streaming._on_undrawn(COVER.capture_id)
+    assert streaming._retry_delay_ms == imagerystream._RETRY_DELAY_MAX_MS
+
+
+def test_a_failed_draw_is_not_counted_while_signed_out_or_while_the_sign_in_is_renewed(combined):
+    streaming = combined.streaming
+    streaming._on_undrawn(COVER.capture_id)  # nobody signed in
+    assert streaming._failing == frozenset()
+    _sign_in(streaming)
+    streaming._needs_reconnect = True  # a 401 came first: every image fails, for now
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._failing == frozenset()
+    # A refused image has its own list.
+    streaming._needs_reconnect = False
+    streaming._refused = {COVER.capture_id}
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._failing == frozenset()
+
+
+def test_a_failed_draw_that_hid_nothing_does_not_redraw_the_layer(combined):
+    streaming = combined.streaming
+    _sign_in(streaming)
+    streaming._on_undrawn(COVERED.capture_id)  # the older image: it covers nothing
+    generation = streaming._generation
+    streaming._rebuild_changed()
+    assert streaming._generation == generation
+
+
+def test_refusals_arriving_together_work_the_stack_out_once(combined):
+    streaming = combined.streaming
+    rebuilt: list[int] = []
+    rebuild = streaming._rebuild_index
+    streaming._rebuild_index = lambda *args, **kwargs: (rebuilt.append(1), rebuild())[1]
+    streaming._on_problem(COVER.capture_id, "visual", 403, "refused")
+    streaming._on_problem(COVERED.capture_id, "visual", 404, "gone")
+    assert rebuilt == [] and streaming._rebuild_scheduled
+    generation = streaming._generation
+    streaming._rebuild_changed()
+    assert rebuilt == [1]
+    assert {COVER.capture_id, COVERED.capture_id} <= streaming._index.hidden
+    assert streaming._generation > generation
+
+
+def test_a_new_project_does_not_keep_the_last_projects_choices(combined):
+    streaming = combined.streaming
+    streaming.hide_images([COVER.capture_id])
+    generation = streaming._generation
+    streaming.on_project_cleared()
+    assert streaming._hidden == set() and streaming._shown == set()
+    assert COVER.capture_id not in streaming._index.hidden
+    assert streaming._generation > generation
+    # Forgotten in memory only: the project that is gone keeps what was saved in it.
+    scope = imagerystream._PROJECT_SCOPE
+    assert combined.project.entries[(scope, imagerystream._HIDDEN_KEY)] == COVER.capture_id
+    # With nothing to forget, nothing is redrawn.
+    generation = streaming._generation
+    streaming.on_project_cleared()
+    assert streaming._generation == generation
 
 
 def test_resetting_the_choices_goes_back_to_what_the_layer_draws_by_itself(combined):
@@ -291,7 +527,7 @@ def test_resetting_the_choices_goes_back_to_what_the_layer_draws_by_itself(combi
     assert streaming._hidden == set() and streaming._shown == set()
     assert streaming._index.chosen == frozenset()
     assert streaming._covered == {COVERED.capture_id}
-    assert "2 choice(s)" in combined.messages[-1]
+    assert "1 choice(s)" in combined.messages[-1]
     assert "1 image(s) wholly under newer images" in combined.messages[-1]
     _draw_tiles(streaming)
     assert COVERED.capture_id not in combined.read
@@ -323,38 +559,115 @@ def test_another_projects_choices_are_not_drawn_from_tiles_kept_for_the_last(com
     assert combined.read == [COVERED.capture_id]
 
 
-def test_an_image_listed_on_two_pages_of_the_catalog_is_kept_once(combined, monkeypatch):
-    """Pages count from the newest: an image added between two requests repeats one."""
+def _catalog_of(combined, monkeypatch, reads: list[dict]) -> list[int]:
+    """Serve ``reads`` -- one ``{offset: page}`` per read of the catalog -- and run tasks
+    at once. Returns the offsets asked for, as they come."""
+    _sign_in(combined.streaming)
+    asked: list[int] = []
+    state = {"read": -1}
+
+    def fetch(_base_url, _path, _authcfg, _feedback, *, offset, limit):
+        if offset == 0:
+            state["read"] += 1
+        asked.append(offset)
+        return reads[min(state["read"], len(reads) - 1)][offset]
+
+    monkeypatch.setattr(imagerystream.client, "fetch_imagery_catalog", fetch)
+    feedback = SimpleNamespace(isCanceled=lambda: False)
+    combined.plugin._run_read_task = lambda _name, work, done: done(work(feedback))
+    return asked
+
+
+def test_an_image_added_while_the_catalog_is_read_is_not_missed(combined, monkeypatch):
+    """Pages count from the newest: an image added between two requests repeats the last
+    image of a page on the next, and is itself on neither. The catalog is read again."""
     streaming = combined.streaming
-    streaming._identity = imagerystream._Identity(
-        base_url="https://api.example",
-        authcfg="cfg",
-        account="somebody@example.org",
-        signed_urls_path="/v1/signed-urls",
-        catalog_path="/v1/imagery/catalog",
+    added = feature(3, "2026-06-01T00:00:00+00:00", (-40.0, 10.0, -39.9, 10.1))
+    newer = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
+    older = feature(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False)
+    asked = _catalog_of(
+        combined,
+        monkeypatch,
+        [
+            {
+                0: {"features": [newer], "next_offset": 1, "numberMatched": 2},
+                1: {"features": [newer, older], "next_offset": None, "numberMatched": 3},
+            },
+            {0: {"features": [added, newer, older], "next_offset": None, "numberMatched": 3}},
+        ],
     )
+    streaming._records = None
+    streaming._load_catalog()
+    assert asked == [0, 1, 0]
+    assert [record.capture_id for record in streaming._records] == [
+        capture(3, NEW, (0, 0, 1, 1)).capture_id,
+        COVER.capture_id,
+        COVERED.capture_id,
+    ]
+    assert streaming._covered == {COVERED.capture_id}
+
+
+def test_an_image_still_repeated_on_the_second_read_is_kept_once(combined, monkeypatch):
+    streaming = combined.streaming
     newer = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
     older = feature(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False)
     pages = {
         0: {"features": [newer], "next_offset": 1, "numberMatched": 2},
         1: {"features": [newer, older], "next_offset": None, "numberMatched": 3},
     }
-    asked: list[int] = []
-
-    def fetch(_base_url, _path, _authcfg, _feedback, *, offset, limit):
-        asked.append(offset)
-        return pages[offset]
-
-    monkeypatch.setattr(imagerystream.client, "fetch_imagery_catalog", fetch)
-    feedback = SimpleNamespace(isCanceled=lambda: False)
-    combined.plugin._run_read_task = lambda _name, work, done: done(work(feedback))
+    asked = _catalog_of(combined, monkeypatch, [pages])
     streaming._records = None
-    streaming._load_catalog()
-    assert asked == [0, 1]
+    streaming._load_catalog(footprints=False, announce=True)
+    assert asked == [0, 1] * imagerystream.CATALOG_READS
     assert streaming._records == (COVER, COVERED)
     # The newer image is drawn, not taken to be under its own second listing.
     assert COVER.capture_id not in streaming._index.hidden
     assert streaming._covered == {COVERED.capture_id}
+
+
+def test_the_catalog_is_said_to_be_cut_short_only_when_it_was(combined, monkeypatch):
+    streaming = combined.streaming
+    filled: list = []
+    layer = SimpleNamespace(name=lambda: "Imagery footprints")
+    streaming._fill_footprints = lambda records: (filled.append(records), layer)[1]
+    newer = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
+    older = feature(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False)
+    # The count is one more than was read, as when an image is added meanwhile.
+    _catalog_of(
+        combined,
+        monkeypatch,
+        [{0: {"features": [newer, older], "next_offset": None, "numberMatched": 3}}],
+    )
+    streaming._load_catalog(footprints=True, announce=True)
+    assert filled and "only the newest" not in combined.messages[-1]
+    # Every page allowed was read and the catalog has more.
+    monkeypatch.setattr(imagerystream, "FOOTPRINT_MAX_PAGES", 1)
+    _catalog_of(
+        combined,
+        monkeypatch,
+        [{0: {"features": [newer], "next_offset": 1, "numberMatched": 2}}],
+    )
+    streaming._load_catalog(footprints=True, announce=True)
+    assert "The catalog lists 2; only the newest 1 were loaded." in combined.messages[-1]
+
+
+def test_filling_the_footprints_does_not_recolour_the_ones_it_replaces(combined, monkeypatch):
+    streaming = combined.streaming
+    updated: list[int] = []
+    streaming._update_footprint_shown = lambda: updated.append(1)
+    streaming._fill_footprints = lambda records: SimpleNamespace(name=lambda: "footprints")
+    newer = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
+    _catalog_of(
+        combined,
+        monkeypatch,
+        [{0: {"features": [newer], "next_offset": None, "numberMatched": 1}}],
+    )
+    streaming._load_catalog(footprints=True)
+    assert updated == []
+    # With no footprints layer to fill, the rebuild keeps what there is up to date.
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda project=None: None)
+    streaming._load_catalog()
+    assert updated == [1]
 
 
 def test_images_streamed_together_are_stacked_newest_on_top(combined, monkeypatch):

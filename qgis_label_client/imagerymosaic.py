@@ -4,7 +4,7 @@ Each tile is a 256 x 256 Web Mercator PNG with transparency. The images under it
 warped into it one after another, bottom first, so the newest -- warped last -- ends up
 on top, and transparent where no image has pixels, so the basemap shows through. Images
 an image over them hides in the whole tile are not opened at all, unless that image
-cannot be drawn.
+cannot be drawn or leaves any of the tile clear.
 
 WHAT GDAL READS
 
@@ -89,37 +89,48 @@ def render(
     *,
     cover: int | None = None,
     hidden: Collection[int] = (),
+    failed: list[int] | None = None,
 ) -> bytes | None:
     """The tile at ``bounds`` (EPSG:3857) drawn from ``sources``, bottom first.
 
     ``sources[cover]`` hides the sources at the indices in ``hidden`` everywhere in this
     tile, so those are never opened -- unless ``sources[cover]`` itself cannot be drawn,
-    because it does not open or a read of it fails; then the tile is drawn again from
-    every source, as if nothing hid them.
+    because it does not open or a read of it fails, or what is drawn without them leaves
+    any pixel of the tile less than opaque; then the tile is drawn again from every
+    source, as if nothing hid them.
 
     Returns ``None`` when no source drew anything there. A source that cannot be opened
     -- refused, gone, not signed in -- is skipped: one missing image must not blank its
     neighbours, and the access problem itself is reported by the stream that refused it.
+    ``failed``, when given, is filled with the indices of the sources that could not be
+    drawn, so the caller can stop counting on them to hide anything.
     """
     gdal, _osr = _gdal()
     gdal.PushErrorHandler("CPLQuietErrorHandler")
     try:
+        undrawn: list[int] = []
+        drawn: bytes | object | None = _REDRAW
         if cover is not None and hidden and 0 <= cover < len(sources):
-            drawn = _draw(sources, bounds, skip=frozenset(hidden), cover=cover)
-            if drawn is not _COVER_FAILED:
-                return drawn  # type: ignore[return-value]
-        return _draw(sources, bounds)  # type: ignore[return-value]
+            drawn = _draw(sources, bounds, undrawn, skip=frozenset(hidden), cover=cover)
+        if drawn is _REDRAW:
+            undrawn.clear()
+            drawn = _draw(sources, bounds, undrawn)
+        if failed is not None:
+            failed.extend(undrawn)
+        return drawn  # type: ignore[return-value]
     finally:
         gdal.PopErrorHandler()
 
 
-#: What :func:`_draw` returns when the image that hid others could not be drawn.
-_COVER_FAILED = object()
+#: What :func:`_draw` returns when the sources it left out may show after all: the image
+#: that hid them could not be drawn, or the tile came out with a clear pixel in it.
+_REDRAW = object()
 
 
 def _draw(
     sources: Sequence[str],
     bounds: tuple[float, float, float, float],
+    undrawn: list[int],
     *,
     skip: frozenset[int] = frozenset(),
     cover: int | None = None,
@@ -149,13 +160,19 @@ def _draw(
                 warped = False
             finally:
                 dataset = None
-        if index == cover and not warped:
-            return _COVER_FAILED
+        if not warped:
+            undrawn.append(index)
+            if index == cover:
+                return _REDRAW
         drew = drew or warped
     if not drew:
         return None
     alpha = canvas.GetRasterBand(4)
-    _minimum, maximum = alpha.ComputeRasterMinMax(False)
+    minimum, maximum = alpha.ComputeRasterMinMax(False)
+    if skip and minimum < 255:
+        # The outline said the image over the others fills this tile, and its pixels do
+        # not: they stop short of it, or it is clear inside. What is under may show.
+        return _REDRAW
     if maximum <= 0:
         return None
     return _png(canvas)

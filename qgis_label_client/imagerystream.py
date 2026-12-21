@@ -20,9 +20,10 @@ whose pyramid is too shallow to be read cheaply from far away is limited to the 
 where it is (:func:`~.core.imagerysource.zoom_out_limit`). In the combined layer, an image
 wholly under newer images is not read at all until somebody turns it on
 (:func:`~.core.imagerysource.resolve_stack`, :mod:`.imagerycover`), and a tile inside one
-image's pixel outline reads nothing under it. "Over" and "under" follow the order drawn,
-which somebody may change by dragging rows of the panel's Images in view list
-(:func:`~.core.imagerysource.stack_order`, :mod:`.core.imagerylist`).
+image's pixel outline reads nothing under it. An image that cannot be drawn hides
+nothing: what is under it is drawn until it can be drawn again. "Over" and "under" follow
+the order drawn, which somebody may change by dragging rows of the panel's Images in view
+list (:func:`~.core.imagerysource.stack_order`, :mod:`.core.imagerylist`).
 
 THREADS, AND THE MAIN THREAD IN PARTICULAR
 
@@ -175,6 +176,15 @@ _MARKER_SCALE = 250_000
 
 #: Wait before retrying layers that failed to open on a server error.
 _RECONNECT_DELAY_MS = 30_000
+
+#: Wait before the combined layer tries again an image it could not draw, and the longest
+#: that wait grows to: doubled each time, so an image that stays broken is not retried,
+#: and the layer not redrawn, every half minute for as long as QGIS is open.
+_RETRY_DELAY_MS = 30_000
+_RETRY_DELAY_MAX_MS = 15 * 60_000
+
+#: How often the catalog is read from the top when an image is added while it is read.
+CATALOG_READS = 2
 
 #: GDAL settings for the proxy's URLs only (path-specific, never global).
 _GDAL_OPTIONS = {
@@ -336,15 +346,24 @@ class _Relay(QObject):
     """Carries a proxy-thread problem to the main thread (queued, by thread affinity)."""
 
     problem = pyqtSignal(str, str, int, str)
+    #: Capture ids, comma separated, of images a tile of the combined layer could not draw.
+    undrawn = pyqtSignal(str)
 
-    def __init__(self, callback) -> None:
+    def __init__(self, callback, undrawn=None) -> None:
         super().__init__()
         self._callback = callback
+        self._undrawn = undrawn
         self.problem.connect(self._deliver)
+        self.undrawn.connect(self._deliver_undrawn)
 
     @pyqtSlot(str, str, int, str)
     def _deliver(self, capture_id: str, asset: str, status: int, message: str) -> None:
         self._callback(capture_id, asset, status, message)
+
+    @pyqtSlot(str)
+    def _deliver_undrawn(self, capture_ids: str) -> None:
+        if self._undrawn is not None:
+            self._undrawn(capture_ids)
 
 
 @dataclass(frozen=True)
@@ -529,6 +548,12 @@ class ImageryStreaming:
         self._hidden: set[str] = set()
         self._shown: set[str] = set()
         self._refused: set[str] = set()
+        #: Images a tile could not draw, for a reason that may pass: they hide nothing
+        #: until they are tried again. Swapped whole; the proxy's threads read it.
+        self._failing: frozenset[str] = frozenset()
+        self._retry_delay_ms = _RETRY_DELAY_MS
+        self._retry_scheduled = False
+        self._rebuild_scheduled = False
         #: The order somebody dragged images into, top first; empty: newest on top.
         self._order: list[str] = []
         #: What the last rebuild worked out: every image as drawn, top first, whether
@@ -555,7 +580,7 @@ class ImageryStreaming:
     # --- lifecycle ---------------------------------------------------------------------
 
     def install(self) -> None:
-        self._relay = _Relay(self._on_problem)
+        self._relay = _Relay(self._on_problem, self._on_undrawn)
         teardown = self.plugin.teardown
         reader = QgsPathResolver.setPathPreprocessor(self._read_source)
         teardown.add(
@@ -586,6 +611,9 @@ class ImageryStreaming:
                 "imagery list footprint selection",
                 lambda: canvas.selectionChanged.disconnect(self._map_selection_changed),
             )
+        # The plugin may be loaded into a project that is already open -- enabled,
+        # upgraded, reloaded -- and no readProject follows to bring its choices.
+        self._load_choices()
         self.update_identity()
         self._rebase_open_layers()
         self.refresh_cache_label()
@@ -715,6 +743,7 @@ class ImageryStreaming:
         if before != after:
             # Refusals belonged to the previous sign-in; this one is asked afresh.
             self._refused.clear()
+            self._failing = frozenset()
         wants_reconnect = before != after or self._needs_reconnect or bool(self._styles)
         if (
             identity is not None
@@ -809,10 +838,11 @@ class ImageryStreaming:
                 )
             return
         if status in (403, 404) and capture_id and capture_id not in self._refused:
-            # Leave it out of the combined layer, or every repaint would ask again.
+            # Leave it out of the combined layer, or every repaint would ask again. An
+            # account refused many images hears of them one by one as it pans: the stack
+            # is worked out once for all that arrive together.
             self._refused.add(capture_id)
-            self._rebuild_index()
-            self._bump_mosaic()
+            self._schedule_rebuild()
         if status == 403:
             if self._first_time((403, capture_id), 3600):
                 self.plugin._message(
@@ -848,6 +878,70 @@ class ImageryStreaming:
             self._schedule_reconnect()
         if self._first_time((status, ref.key), 120):
             log_warning(f"Streaming {capture_id} ({asset}) failed: {message}")
+
+    def _schedule_rebuild(self) -> None:
+        """Work the stack out again on the next turn of the event loop: once for every
+        refusal and failed draw reported until then."""
+        if self._rebuild_scheduled:
+            return
+        self._rebuild_scheduled = True
+        QTimer.singleShot(0, self._rebuild_changed)
+
+    def _rebuild_changed(self) -> None:
+        self._rebuild_scheduled = False
+        if self.closed:
+            return
+        before = self._index
+        self._rebuild_index()
+        if self._index != before:
+            self._bump_mosaic()
+
+    def _undrawn_from_thread(self, capture_ids: Iterable[str]) -> None:
+        relay = self._relay
+        if relay is not None:
+            relay.undrawn.emit(",".join(capture_ids))
+
+    def _on_undrawn(self, capture_ids: str) -> None:
+        """A tile of the combined layer could not draw these images. Main thread.
+
+        Storage or the API failed, a read timed out, GDAL could not make sense of the
+        file. Whatever it was, an image that is not drawn hides nothing: the images under
+        it are drawn until it is tried again. A refusal is not this: it has its own list,
+        and lasts as long as the sign-in. Nor is a sign-in that ran out, which fails
+        every image at once and ends with a reconnect.
+        """
+        if self.closed or self._current() is None or self._needs_reconnect:
+            return
+        new = {capture_id for capture_id in capture_ids.split(",") if capture_id}
+        new -= self._failing
+        new -= self._refused
+        if not new:
+            return
+        self._failing = self._failing | new
+        self._schedule_rebuild()
+        self._schedule_retry()
+
+    def _schedule_retry(self) -> None:
+        """Try the images that could not be drawn again a little later; later each time."""
+        if self._retry_scheduled:
+            return
+        self._retry_scheduled = True
+        delay = self._retry_delay_ms
+        self._retry_delay_ms = min(delay * 2, _RETRY_DELAY_MAX_MS)
+        QTimer.singleShot(delay, self._retry_failing)
+
+    def _retry_failing(self) -> None:
+        self._retry_scheduled = False
+        if self.closed or not self._failing or self._current() is None:
+            return
+        proxy = self._proxy
+        if proxy is not None:
+            # GDAL remembers a failed open as "file not found"; without this it never retries.
+            _forget_gdal(proxy.prefix)
+        self._failing = frozenset()
+        self._rebuild_index()
+        # Always: the tiles drawn without those images are tried with them again.
+        self._bump_mosaic()
 
     def _schedule_reconnect(self) -> None:
         """Retry layers that failed to open on a server error, once, a little later."""
@@ -1044,17 +1138,26 @@ class ImageryStreaming:
         if self.closed or self._current() is None:
             return
         self._prune_styles()
-        if mosaic_layers():
+        layers = streamed_layers()
+        combined = mosaic_layers()
+        if not layers and not combined:
+            return
+        proxy = self.ensure_started()
+        # GDAL remembers a failed open as "file not found"; without this it never retries,
+        # in a single image's layer or in a tile of the combined one.
+        _forget_gdal(proxy.prefix)
+        if combined:
+            # The images that could not be drawn are tried again, and hide again.
+            failing, self._failing = self._failing, frozenset()
+            self._retry_delay_ms = _RETRY_DELAY_MS
             if self._records is None:
                 self._load_catalog()  # repaints the combined layer once loaded
             else:
+                if failing:
+                    self._rebuild_index()
                 self._bump_mosaic()
-        layers = streamed_layers()
         if not layers:
             return
-        proxy = self.ensure_started()
-        # GDAL remembers a failed open as "file not found"; without this it never retries.
-        _forget_gdal(proxy.prefix)
         broken = [
             layer.id()
             for layer, _ref in layers
@@ -1083,6 +1186,7 @@ class ImageryStreaming:
         # The catalog is per account too: what one may see is not what another may.
         self._records = None
         self._refused.clear()
+        self._failing = frozenset()
         self._rebuild_index()
         if proxy is not None:
             _forget_gdal(proxy.prefix)
@@ -1147,11 +1251,13 @@ class ImageryStreaming:
         if identity is None:
             return
 
-        def work(feedback):
+        def read(feedback):
+            """Every page, newest first: the records, the count, and how the read went."""
             records: list[CaptureRecord] = []
             listed: set[str] = set()
             offset = 0
             total = None
+            repeated = False
             for _page in range(FOOTPRINT_MAX_PAGES):
                 document = client.fetch_imagery_catalog(
                     identity.base_url,
@@ -1162,31 +1268,44 @@ class ImageryStreaming:
                     limit=FOOTPRINT_PAGE,
                 )
                 page, next_offset, total = rules.parse_catalog(document)
-                # Pages are counted from the newest image: one added between two requests
-                # pushes the last image of a page onto the next as well. Listed once.
                 for record in page:
-                    if record.capture_id not in listed:
+                    if record.capture_id in listed:
+                        repeated = True
+                    else:
                         listed.add(record.capture_id)
                         records.append(record)
                 if next_offset is None or not page or feedback.isCanceled():
-                    break
+                    return records, total, repeated, False
                 offset = next_offset
-            return records, total
+            # Every page allowed was read and the catalog has more.
+            return records, total, repeated, True
+
+        def work(feedback):
+            # Pages are counted from the newest image: one added between two requests
+            # pushes the last image of a page onto the next as well, and is itself on
+            # neither. So a repeat means an image is missing: read again from the top.
+            # Should images keep arriving, the last read stands, each image listed once.
+            for _attempt in range(CATALOG_READS):
+                records, total, repeated, cut_short = read(feedback)
+                if not repeated or feedback.isCanceled():
+                    break
+            return records, total, cut_short
 
         def done(result):
-            records, total = result
+            records, total, cut_short = result
             self._records = tuple(records)
-            # First, so the footprints are filled knowing which images are covered.
-            self._rebuild_index()
-            layer = None
-            if footprints or footprints_layer() is not None:
-                layer = self._fill_footprints(records)
+            refill = footprints or footprints_layer() is not None
+            # First, so the footprints are filled knowing which images are covered. The
+            # filling gives every outline its colour itself: no need to recolour the old
+            # features it is about to replace.
+            self._rebuild_index(footprints=not refill)
+            layer = self._fill_footprints(records) if refill else None
             self._bump_mosaic()
             if announce and layer is not None:
                 shown = sum(1 for record in records if record.footprint_wkt)
                 more = (
                     f" The catalog lists {total}; only the newest {len(records)} were loaded."
-                    if total is not None and total > len(records)
+                    if cut_short and total is not None and total > len(records)
                     else ""
                 )
                 self.plugin._message(
@@ -1551,13 +1670,20 @@ class ImageryStreaming:
         self._tiles.clear()
         self._refresh_mosaic_layers()
 
-    def _rebuild_index(self) -> None:
+    def _rebuild_index(self, asked: Iterable[str] = (), *, footprints: bool = True) -> None:
         """Work out what the combined layer draws. Main thread; once per change, not per tile.
 
         Which images cover which is asked of GEOS only for images whose covers changed:
         the answers are kept for as long as the catalog is the same one. They are keyed by
         the exact images over each image, so they stay right when the order changes; what
         is worked out again here, for every change, is which images are over which.
+
+        ``asked`` are the images somebody has just turned on or off. Such a choice is
+        remembered only where it differs from what the layer does by itself: an image
+        turned on is remembered if images over it cover it, one turned off if they do
+        not. So turning an image off and on again leaves it as it was, and an image never
+        stays on, and downloaded, under images that come to cover it later, unless
+        somebody turned it on while it was covered.
         """
         records = self._records or ()
         if self._cover_test is None or self._cover_records is not records:
@@ -1568,24 +1694,44 @@ class ImageryStreaming:
         choices = dict.fromkeys(self._hidden, False)
         choices.update(dict.fromkeys(self._shown, True))
         states = rules.resolve_stack(
-            records, choices, self._cover_test, unusable=self._refused, ranks=ranks
+            records,
+            choices,
+            self._cover_test,
+            unusable=self._refused | self._failing,
+            ranks=ranks,
         )
+        for capture_id in asked:
+            state = states.get(capture_id)
+            # Shown and not covered, or covered and not shown: what the layer would do.
+            if state is not None and state.shown != state.covered:
+                self._shown.discard(capture_id)
+                self._hidden.discard(capture_id)
         self._drawn = tuple(drawn)
         self._custom_order = bool(self._order) and [r.capture_id for r in drawn] != [
             r.capture_id for r in rules.stack_order(records)
         ]
         self._states = states
+        off = self._hidden | self._refused
         self._covered = frozenset(
-            capture_id for capture_id, state in states.items() if state.covered and not state.shown
+            capture_id
+            for capture_id, state in states.items()
+            if state.covered and not state.shown and capture_id not in off
         )
         left_out = {capture_id for capture_id, state in states.items() if not state.shown}
         self._index = rules.MosaicIndex(
             records,
             frozenset(left_out | self._hidden | self._refused),
-            frozenset(self._shown),
+            # Read under an image that hides it in a tile only while it is on though
+            # covered: any other image is hidden there as it always was.
+            frozenset(
+                capture_id
+                for capture_id in self._shown
+                if capture_id in states and states[capture_id].covered
+            ),
             ranks,
         )
-        self._update_footprint_shown()
+        if footprints:
+            self._update_footprint_shown()
         self.refresh_view_list()
 
     def _render_tile(self, tile: TileRef) -> bytes:
@@ -1607,12 +1753,17 @@ class ImageryStreaming:
                 rules.layer_source(proxy.port, proxy.token, AssetRef(record.capture_id, tile.asset))
                 for record in plan.records
             ]
+            failed: list[int] = []
             body = imagerymosaic.render(
                 sources,
                 rules.tile_bounds_3857(tile.z, tile.x, tile.y),
                 cover=plan.cover,
                 hidden=plan.hidden,
+                failed=failed,
             )
+            undrawn = [plan.records[position].capture_id for position in failed]
+            if any(capture_id not in self._failing for capture_id in undrawn):
+                self._undrawn_from_thread(undrawn)
         body = body or imagerymosaic.empty_tile()
         if tile.generation == generation:
             self._tiles.put(tile, body)
@@ -1652,15 +1803,25 @@ class ImageryStreaming:
         self.show_images(capture_ids)
 
     def _choose(self, capture_ids: Iterable[str], shown: bool) -> set[str]:
-        """Turn these images on or off, whatever covers them. Saved with the project."""
+        """Turn these images on or off. Remembered, and saved with the project, only where
+        the layer would not do the same by itself (:meth:`_rebuild_index`)."""
         wanted = set(capture_ids)
-        (self._shown if shown else self._hidden).update(wanted)
         (self._hidden if shown else self._shown).difference_update(wanted)
-        self._choices_changed()
+        (self._shown if shown else self._hidden).update(wanted)
+        self._choices_changed(wanted)
         return wanted
 
+    def _on_though_covered(self, capture_ids: Iterable[str]) -> int:
+        """How many of these images are drawn although images over them cover them."""
+        states = self._states
+        return sum(
+            1
+            for capture_id in capture_ids
+            if capture_id in states and states[capture_id].covered and states[capture_id].shown
+        )
+
     def hide_images(self, capture_ids: Iterable[str]) -> None:
-        """Leave these images out of the combined layer, whatever covers them."""
+        """Leave these images out of the combined layer."""
         wanted = self._choose(capture_ids, False)
         self.plugin._message(
             f"Left {len(wanted)} image(s) out of the imagery layer; their outlines turn "
@@ -1669,9 +1830,9 @@ class ImageryStreaming:
 
     def show_images(self, capture_ids: Iterable[str]) -> None:
         """Draw these images, even under newer images: then they are downloaded as viewed."""
-        wanted = set(capture_ids)
-        covered = len(wanted & self._covered)
-        self._choose(wanted, True)
+        wanted = self._choose(capture_ids, True)
+        # Counted once they are on: an image may be covered only by one turned on with it.
+        covered = self._on_though_covered(wanted)
         under = (
             f" {covered} of them are under newer images: they are now downloaded as you "
             "view them, although the newer images hide them."
@@ -1682,11 +1843,18 @@ class ImageryStreaming:
 
     def show_all(self) -> None:
         """Draw every image, those under newer images too, as a tick on each would."""
+        if self._records is None and self._current() is not None:
+            # Which images are under newer ones is not known before the catalog is.
+            self._load_catalog(self.show_all)
+            return
         count = len(self._hidden)
-        covered = len(self._covered)
         self._hidden.clear()
-        self._shown.update(record.capture_id for record in self._records or ())
-        self._choices_changed()
+        everything = {record.capture_id for record in self._records or ()}
+        self._shown.update(everything)
+        self._choices_changed(everything)
+        # Counted once every image is on: bringing back the image on top is what puts
+        # the images under it under a newer image again.
+        covered = self._on_though_covered(everything)
         under = (
             f" That includes {covered} image(s) under newer images, now downloaded as you "
             "view them; Reset to defaults leaves them out again."
@@ -1742,9 +1910,11 @@ class ImageryStreaming:
             f"imagery layer draws the newest images on top.{off}"
         )
 
-    def _choices_changed(self) -> None:
+    def _choices_changed(self, asked: Iterable[str] = ()) -> None:
+        # Worked out first: which of the choices just made are worth keeping is known
+        # only once the stack is.
+        self._rebuild_index(asked)
         self._save_choices()
-        self._rebuild_index()
         self._bump_mosaic()
 
     def _load_choices(self) -> None:

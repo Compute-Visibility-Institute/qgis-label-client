@@ -53,6 +53,31 @@ def test_unload_is_idempotent(fake_iface):
     assert fake_iface.toolbar_icons == []
 
 
+def test_loading_into_an_open_project_reads_its_image_choices(fake_iface, monkeypatch):
+    """Enabled, upgraded or reloaded with a project open, no readProject follows: without
+    this the saved choices are ignored, and then overwritten by the next one made."""
+    from qgis.core import QgsProject
+
+    from qgis_label_client import imagerystream
+
+    hidden = "2c8aecc6-d81b-4280-9140-6e23d782a212"
+    shown = "3d9bfdd7-e92c-4391-a251-7f34e893b323"
+    saved = {imagerystream._HIDDEN_KEY: hidden, imagerystream._SHOWN_KEY: shown}
+    monkeypatch.setattr(
+        QgsProject.instance(),
+        "readEntry",
+        lambda _scope, key, default="": (saved.get(key, default), key in saved),
+        raising=False,
+    )
+    plugin = LabelClientPlugin(fake_iface)
+    plugin.initGui()
+    assert plugin.imagery._hidden == {hidden} and plugin.imagery._shown == {shown}
+    # A new project starts from what the layer draws by itself.
+    plugin._on_project_cleared()
+    assert plugin.imagery._hidden == set() and plugin.imagery._shown == set()
+    plugin.unload()
+
+
 def test_every_attachment_registers_a_teardown(fake_iface):
     plugin = LabelClientPlugin(fake_iface)
     plugin.initGui()
