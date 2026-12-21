@@ -8,11 +8,14 @@ QGIS Python environment, where the stubs stand aside, e.g. on macOS::
 
 Elsewhere they are skipped. The same cases on rectangles, without GEOS, are in
 ``test_imagery_cover_rules.py``. The tolerance cases mirror the web viewer's
-(labeling-platform#104): a gap up to a quarter metre between covering outlines is rounding.
+(labeling-platform#104): each covering outline reaches a quarter metre, so a seam between
+two of them is closed up to half a metre. Their images are a kilometre or two across, too
+small for a stored edge to lie off the pixels' own; the wide ones further down are not.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -30,6 +33,9 @@ pytestmark = pytest.mark.skipif(
 #: A metre in degrees of latitude; these images are near enough the equator for longitude.
 METRE = 1.0 / 111_320
 AREA = (-30.0, 0.0, -29.9, 0.1)
+#: A small image and the two halves of what covers it, all under 3 km a side.
+SMALL = (-30.0, 0.0, -29.99, 0.01)
+SEAM = -29.995
 
 
 def covered(image, *covers) -> bool:
@@ -55,13 +61,13 @@ def test_two_outlines_together_cover_what_neither_covers_alone():
     assert not covered(image, east)
 
 
-def test_a_seam_up_to_a_quarter_metre_is_rounding_and_wider_is_a_gap():
-    image = capture(1, OLD, AREA)
+def test_a_seam_is_closed_up_to_half_a_metre_and_wider_is_a_gap():
+    """Each outline reaches a quarter metre: no point of a closed seam is further from one."""
+    image = capture(1, OLD, SMALL)
 
     def halves(gap_m: float):
-        seam = -29.95
-        west = capture(2, NEW, (-30.05, -0.05, seam, 0.15))
-        east = capture(3, NEW, (seam + gap_m * METRE, -0.05, -29.85, 0.15))
+        west = capture(2, NEW, (-30.005, -0.005, SEAM, 0.015))
+        east = capture(3, NEW, (SEAM + gap_m * METRE, -0.005, -29.985, 0.015))
         return west, east
 
     assert covered(image, *halves(0.2))  # every point within 0.2 m of an outline
@@ -70,8 +76,8 @@ def test_a_seam_up_to_a_quarter_metre_is_rounding_and_wider_is_a_gap():
 
 
 def test_a_slanted_seam_within_the_tolerance_is_rounding_too():
-    image = capture(1, OLD, AREA)
-    big = (-30.05, -0.05, -29.85, 0.15)
+    image = capture(1, OLD, SMALL)
+    big = (-30.005, -0.005, -29.985, 0.015)
     # The two covers meet along a diagonal; the second stops a little short of it.
     shift = 0.1 * METRE
     lower = [[big[0], big[1]], [big[2], big[1]], [big[0], big[3]], [big[0], big[1]]]
@@ -169,3 +175,66 @@ def test_the_rule_and_geos_agree_through_resolve_stack():
     east = capture(3, MID, (-29.95, -0.05, -29.85, 0.15))
     states = rules.resolve_stack([image, west, east], {}, CoverCheck())
     assert states[image.capture_id] == rules.StackState(shown=False, covered=True)
+
+
+# --- wide outlines: a stored edge may lie metres from the pixels' own ----------------------
+
+#: Degrees of longitude in a metre at 41 N, where the wide images are.
+EAST_METRE = 1.0 / (111_320 * math.cos(math.radians(41.0)))
+#: 15 km east-west: its south and north edges may lie 3.8 m from the pixels' own.
+WIDE = (112.0, 41.0, 112.0 + 15_000 * EAST_METRE, 41.05)
+
+
+def _inside_wide(south_m: float, west_m: float = 2_000.0):
+    """A kilometre-wide image in WIDE, its south edge ``south_m`` north of WIDE's and its
+    west edge ``west_m`` east of WIDE's."""
+    west = WIDE[0] + west_m * EAST_METRE
+    south = WIDE[1] + south_m * METRE
+    return capture(1, OLD, (west, south, west + 1_000 * EAST_METRE, 41.04))
+
+
+def test_a_wide_cover_counts_only_where_its_pixels_are_sure_to_be():
+    wide = capture(2, NEW, WIDE)
+    assert wide.drift == pytest.approx(3.84, abs=0.05)
+    # A metre inside the stored south edge may be 2.8 m outside the pixels' own.
+    assert not covered(_inside_wide(1.0), wide)
+    assert not covered(_inside_wide(3.0), wide)
+    assert covered(_inside_wide(5.0), wide)
+    # The west edge runs north-south and barely bows: a metre inside it is inside.
+    assert covered(_inside_wide(5.0, west_m=1.0), wide)
+    # A box under it is held to the same.
+    box = replace(_inside_wide(1.0), outline=False)
+    assert not covered(box, wide)
+
+
+def test_an_image_retaken_over_the_same_area_is_covered_outline_for_outline():
+    """The same corners on the same grid are joined by the same line of pixels."""
+    assert covered(capture(1, OLD, WIDE), capture(2, NEW, WIDE))
+    # Not a box with the same sides: its side is not where its pixels end.
+    assert not covered(capture(1, OLD, WIDE, outline=False), capture(2, NEW, WIDE))
+    # Nor an outline whose south edge only lies along the cover's: other corners, another bow.
+    shorter = (WIDE[0], WIDE[1], WIDE[0] + 14_000 * EAST_METRE, WIDE[3])
+    assert not covered(capture(1, OLD, shorter), capture(2, NEW, WIDE))
+
+
+def test_two_wide_tiles_of_one_delivery_leave_nothing_open_along_the_edge_they_share():
+    middle = 41.025
+    south = capture(2, NEW, (WIDE[0], WIDE[1], WIDE[2], middle))
+    north = capture(3, NEW, (WIDE[0], middle, WIDE[2], WIDE[3]))
+    across = capture(
+        1, OLD, (112.05, middle - 100 * METRE, 112.05 + 1_000 * EAST_METRE, middle + 100 * METRE)
+    )
+    assert covered(across, south, north)
+    # Two outlines that merely meet there, with other corners, may leave a strip open.
+    longer = capture(3, NEW, (WIDE[0] - 1_000 * EAST_METRE, middle, WIDE[2], WIDE[3]))
+    assert not covered(across, south, longer)
+
+
+def test_parts_of_an_outline_that_overlap_cover_what_lies_across_the_overlap():
+    """Mended as one geometry, the overlap of two parts would turn into a hole."""
+    west = rectangle((-30.005, -0.005, -29.994, 0.015))
+    east = rectangle((-29.996, -0.004, -29.985, 0.016))
+    both = capture(2, NEW, geometry={"type": "MultiPolygon", "coordinates": [[west], [east]]})
+    assert covered(capture(1, OLD, SMALL), both)
+    # What neither part holds is still not covered.
+    assert not covered(capture(3, OLD, (-30.0, 0.0, -29.98, 0.01)), both)

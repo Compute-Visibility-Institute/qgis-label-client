@@ -664,6 +664,8 @@ class LabelClientPlugin:
         # brings back the same layer ids, which must be watched again.
         self._source_watches.clear()
         self._project_reading = False
+        # Choices about images belong to the project that is gone.
+        self.imagery.on_project_cleared()
         # The layers they name went with the project: a re-opened one is warned about anew.
         for item, _ids in self._stale_warnings:
             self._pop_message(item)

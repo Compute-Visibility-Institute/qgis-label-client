@@ -208,8 +208,10 @@ class CaptureRecord:
     #: Whether the footprint outlines the image's pixels rather than boxing them
     #: (:func:`is_pixel_outline`). Only an outline can cover another image.
     outline: bool = False
-    #: Every ring of the footprint, holes too, read with the even-odd rule.
+    #: Every ring of the footprint, polygon after polygon: an outer ring, then its holes.
     shape: tuple[tuple[tuple[float, float], ...], ...] = ()
+    #: How many rings of ``shape`` each polygon of the footprint has (:attr:`polygons`).
+    parts: tuple[int, ...] = ()
     #: How far the footprint's edges, stored straight in degrees, may lie from the image's
     #: own edges, in metres (:func:`outline_drift_m`).
     drift: float = 0.0
@@ -218,14 +220,32 @@ class CaptureRecord:
     def date(self) -> str:
         return self.acquired[:10]
 
+    @property
+    def polygons(self) -> tuple[tuple[tuple[tuple[float, float], ...], ...], ...]:
+        """``shape`` polygon by polygon, each read with the even-odd rule by itself.
 
-#: A STAC property saying whether the capture's geometry outlines its pixels. Today the
-#: platform writes only ``false``, on an image added from a lone GeoTIFF, whose geometry is
-#: its georeferenced box; ``true`` is honoured for the day it marks outlines outright.
-#: Read exactly as the web viewer reads it.
+        Not the whole shape at once: where two polygons of one footprint overlap, the
+        image has pixels, and rings counted together would call that a hole.
+        """
+        if not self.parts:
+            return (self.shape,) if self.shape else ()
+        found, start = [], 0
+        for count in self.parts:
+            found.append(self.shape[start : start + count])
+            start += count
+        return tuple(found)
+
+
+#: A STAC property saying whether the capture's geometry outlines its pixels. The
+#: platform writes ``false`` on an image added from a lone GeoTIFF whose geometry is its
+#: georeferenced box, and has since that upload was first written; it writes ``true`` on
+#: one whose outline it traced from the pixels. Read exactly as the web viewer and the
+#: platform's own ingest read it.
 OUTLINE_FLAG = "cvi:footprint_is_valid_pixel_outline"
-#: What ingest records on reading a Maxar delivery's PIXEL_SHAPE. With no flag beside it,
-#: this record is what says the geometry is an outline: every Maxar capture has one.
+#: What ingest records on reading a Maxar delivery's PIXEL_SHAPE, and on tracing an
+#: outline. With no flag beside it, this record is what says the geometry is an outline:
+#: every Maxar capture has one, and nothing else in the platform has ever written one
+#: without the flag. A box is never unmarked: its ``false`` came with the upload itself.
 OUTLINE_SOURCE = "cvi:footprint"
 
 
@@ -384,8 +404,8 @@ def _points(ring: Any) -> tuple[tuple[float, float], ...] | None:
 
 
 def _extent(geometry: Any) -> dict[str, Any]:
-    """``bounds``, outer ``rings`` and the whole ``shape`` of a GeoJSON Polygon or
-    MultiPolygon, or nothing."""
+    """``bounds``, outer ``rings``, the whole ``shape`` and its ``parts`` of a GeoJSON
+    Polygon or MultiPolygon, or nothing."""
     if not isinstance(geometry, Mapping):
         return {}
     kind, coordinates = geometry.get("type"), geometry.get("coordinates")
@@ -395,7 +415,7 @@ def _extent(geometry: Any) -> dict[str, Any]:
         polygons = coordinates
     else:
         return {}
-    rings, shape = [], []
+    rings, shape, parts = [], [], []
     damaged = False
     for polygon in polygons:
         if not isinstance(polygon, Sequence) or not polygon:
@@ -409,6 +429,7 @@ def _extent(geometry: Any) -> dict[str, Any]:
         # would claim pixels the image does not have.
         damaged = damaged or any(hole is None for hole in holes)
         shape.extend([outer, *(hole for hole in holes if hole is not None)])
+        parts.append(len(polygon))
     if not rings:
         return {}
     lons = [lon for ring in rings for lon, _lat in ring]
@@ -417,6 +438,7 @@ def _extent(geometry: Any) -> dict[str, Any]:
         "bounds": (min(lons), min(lats), max(lons), max(lats)),
         "rings": tuple(rings),
         "shape": () if damaged else tuple(shape),
+        "parts": () if damaged else tuple(parts),
     }
 
 
@@ -564,6 +586,11 @@ def _contains(ring: Ring, lon: float, lat: float) -> bool:
     return inside
 
 
+def _inside(polygon: Sequence[Ring], lon: float, lat: float) -> bool:
+    """Whether a point is inside one polygon: its rings read with the even-odd rule."""
+    return sum(_contains(ring, lon, lat) for ring in polygon) % 2 == 1
+
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -592,11 +619,18 @@ def stack_key(record: CaptureRecord) -> tuple[float, float, str]:
 
 # --- which images other images cover -----------------------------------------------------
 
-#: How far covering outlines may fall short of the image under them and still cover it, in
-#: metres, east-west and north-south: above the rounding and reprojection noise where two
-#: outlines share an edge, below one pixel of the finest imagery (30 cm). The web viewer's
-#: ``COVER_TOLERANCE_M``.
+#: How far a point of an image may lie from the pixel outlines over it and still count as
+#: covered, in metres, east-west and north-south: above the rounding and reprojection
+#: noise where two outlines share an edge, below one pixel of the finest imagery (30 cm).
+#: Each outline reaches that far, so an image's edge may stand a quarter metre outside the
+#: outline over it, and a seam between two outlines over it is closed up to half a metre:
+#: no point of the seam is then further than a quarter metre from an outline. The web
+#: viewer's ``COVER_TOLERANCE_M``, read the same way.
 COVER_TOLERANCE_M = 0.25
+
+#: An edge that may lie less than this from the pixels' own edge, in metres, is taken to
+#: be where it is stored (:func:`drifting_edges`): a twenty-fifth of the tolerance.
+DRIFT_IGNORED_M = 0.01
 
 #: How far inside a pixel outline a tile must lie, in metres, before the images under that
 #: outline are skipped for the tile -- on top of the outline's own drift
@@ -619,8 +653,8 @@ def tolerance_at(latitude: float, metres: float = COVER_TOLERANCE_M) -> tuple[fl
 _GRID_HALF_WIDTH = math.radians(3.5)
 
 
-def outline_drift_m(shape: Iterable[Ring]) -> float:
-    """How far a footprint's stored edges may lie from the image's own edges, in metres.
+def edge_drift_m(a: Point, b: Point) -> float:
+    """How far a footprint's stored edge ``a``-``b`` may lie from the image's own, in metres.
 
     A footprint keeps only the corners of the vendor's outline. Between two corners the
     stored edge is straight in degrees and the image's edge straight on the delivery's
@@ -633,21 +667,45 @@ def outline_drift_m(shape: Iterable[Ring]) -> float:
       the edge is from the grid's central meridian: half a zone at most.
 
     Centimetres over a kilometre, 4 m over 15 km east-west at 41°N, tens of metres along
-    a slanted 100 km strip. The worst edge's sum of the three is returned. Checked
-    against UTM itself, edges up to 300 km anywhere in a zone, it falls short of how far
-    an edge really lies off by centimetres at most, which the margin beside it takes up.
+    a slanted 100 km strip. The sum of the three is returned. Checked against UTM itself,
+    edges up to 300 km anywhere in a zone, it falls short of how far an edge really lies
+    off by centimetres at most, which the margin beside it takes up.
     """
-    worst = 0.0
+    (lon1, lat1), (lon2, lat2) = a, b
+    near, far = sorted((min(abs(lat1), 89.0), min(abs(lat2), 89.0)))
+    narrowing = math.cos(math.radians(near))
+    east = abs(lon2 - lon1) * _METRES_PER_DEGREE * narrowing
+    north = abs(lat2 - lat1) * _METRES_PER_DEGREE
+    in_degrees = (east * east + 2.0 * east * north) * math.tan(math.radians(far))
+    on_the_grid = math.hypot(east, north) * north * _GRID_HALF_WIDTH * narrowing
+    return (in_degrees + on_the_grid) / (8.0 * _EARTH_RADIUS_M)
+
+
+def outline_drift_m(shape: Iterable[Ring]) -> float:
+    """How far a footprint's stored edges may lie from the image's own edges, in metres:
+    the worst edge's :func:`edge_drift_m`."""
+    return max(
+        (edge_drift_m(a, b) for ring in shape for a, b in pairwise(ring)),
+        default=0.0,
+    )
+
+
+def drifting_edges(
+    shape: Iterable[Ring], least_m: float = DRIFT_IGNORED_M
+) -> list[tuple[Point, Point, float]]:
+    """The edges of ``shape`` that may lie ``least_m`` or more from the image's own edge,
+    each with how far (:func:`edge_drift_m`).
+
+    Long edges only: an outline traced from the pixels has a vertex every few tens of
+    metres and none of its edges is in here.
+    """
+    found = []
     for ring in shape:
-        for (lon1, lat1), (lon2, lat2) in pairwise(ring):
-            near, far = sorted((min(abs(lat1), 89.0), min(abs(lat2), 89.0)))
-            narrowing = math.cos(math.radians(near))
-            east = abs(lon2 - lon1) * _METRES_PER_DEGREE * narrowing
-            north = abs(lat2 - lat1) * _METRES_PER_DEGREE
-            in_degrees = (east * east + 2.0 * east * north) * math.tan(math.radians(far))
-            on_the_grid = math.hypot(east, north) * north * _GRID_HALF_WIDTH * narrowing
-            worst = max(worst, (in_degrees + on_the_grid) / (8.0 * _EARTH_RADIUS_M))
-    return worst
+        for a, b in pairwise(ring):
+            drift = edge_drift_m(a, b)
+            if drift >= least_m:
+                found.append((a, b, drift))
+    return found
 
 
 def _grow(box: Box, x: float, y: float) -> Box:
@@ -732,7 +790,8 @@ def _enters(a: Point, b: Point, box: Box) -> bool:
 
 
 def shape_contains_box(shape: Sequence[Ring], box: Box) -> bool:
-    """Whether ``box`` lies wholly inside ``shape`` (rings read with the even-odd rule).
+    """Whether ``box`` lies wholly inside ``shape``: one polygon's rings, read with the
+    even-odd rule.
 
     Its corners are inside and no edge of the shape passes through it: then nothing
     separates any of it from its corners.
@@ -741,7 +800,7 @@ def shape_contains_box(shape: Sequence[Ring], box: Box) -> bool:
         return False
     west, south, east, north = box
     for lon, lat in ((west, south), (east, south), (east, north), (west, north)):
-        if sum(_contains(ring, lon, lat) for ring in shape) % 2 == 0:
+        if not _inside(shape, lon, lat):
             return False
     return not any(_enters(a, b, box) for ring in shape for a, b in pairwise(ring))
 
@@ -886,8 +945,9 @@ class MosaicIndex:
     """The captures the combined layer draws, and in which order. Immutable: swapped whole.
 
     ``hidden`` are left out: turned off, covered by default, or refused. ``chosen`` were
-    turned on by somebody: such an image is read wherever it is in view, as before covers
-    were worked out, even under an image that hides it in a tile.
+    turned on by somebody although images over them cover them: such an image is read
+    wherever it is in view, as before covers were worked out, even under an image that
+    hides it in a tile.
     """
 
     records: tuple[CaptureRecord, ...] = ()
@@ -937,7 +997,9 @@ class MosaicIndex:
                 west <= grown[0] and south <= grown[1] and east >= grown[2] and north >= grown[3]
             ):
                 continue
-            if shape_contains_box(record.shape, grown):
+            # Inside one polygon of the outline: rings of two polygons that overlap,
+            # counted together, would read their overlap as a hole.
+            if any(shape_contains_box(polygon, grown) for polygon in record.polygons):
                 hidden = frozenset(
                     below for below in range(index) if records[below].capture_id not in self.chosen
                 )
@@ -945,9 +1007,20 @@ class MosaicIndex:
         return TilePlan(records)
 
     def at(self, lon: float, lat: float, asset: str) -> CaptureRecord | None:
-        """The shown capture drawn on top at a point, or ``None``."""
+        """The shown capture drawn on top at a point, or ``None``.
+
+        An image is at a point inside its footprint and outside the footprint's holes: a
+        hole is where it has no pixels, so what shows there is the image under it. A
+        footprint that is only a box counts everywhere in the box. Its corners may be
+        empty, with an older image showing through, but nothing says where: most of a box
+        is pixels, so the box's image is the better guess for a label's date.
+        """
         for record in reversed(self.covering((lon, lat, lon, lat), asset) or []):
-            if not record.rings or any(_contains(ring, lon, lat) for ring in record.rings):
+            if record.shape:
+                inside = any(_inside(polygon, lon, lat) for polygon in record.polygons)
+            else:
+                inside = not record.rings or any(_contains(ring, lon, lat) for ring in record.rings)
+            if inside:
                 return record
         return None
 
