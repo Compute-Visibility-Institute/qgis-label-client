@@ -207,8 +207,10 @@ class LabelClientDock(QDockWidget):
     #: footprints (or the images in view) as separate layers.
     imageryStreamRequested = pyqtSignal(str)
     imageryCacheClearRequested = pyqtSignal()
-    #: Leave the selected footprints' images out of the combined layer, or bring all back.
+    #: Leave the selected footprints' images out of the combined layer, draw them even
+    #: under newer images, or draw every image.
     imageryHideSelectedRequested = pyqtSignal()
+    imageryShowSelectedRequested = pyqtSignal()
     imageryShowAllRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -469,7 +471,8 @@ class LabelClientDock(QDockWidget):
 
         hint = QLabel(
             "Stream purchased imagery from the server. Only the parts in view are "
-            "downloaded, at the detail the zoom needs.",
+            "downloaded, at the detail the zoom needs. Newer images draw on top; an image "
+            "wholly under newer ones starts off (grey outline) and is not downloaded.",
             group,
         )
         hint.setWordWrap(True)
@@ -494,9 +497,10 @@ class LabelClientDock(QDockWidget):
 
         self.imagery_stream_button = QPushButton("Add imagery layer", group)
         self.imagery_stream_button.setToolTip(
-            "Visual or NIR: one layer drawing every image you can access, finer images on "
+            "Visual or NIR: one layer drawing every image you can access, newer images on "
             "top, fetched tile by tile for the view. Analysis: the selected footprints, or "
-            f"the newest images in view (up to {STREAM_LIMIT}), each as its own layer."
+            f"the newest images in view (up to {STREAM_LIMIT}), each as its own layer, the "
+            "newest on top."
         )
         self.imagery_stream_button.clicked.connect(
             lambda: self.imageryStreamRequested.emit(self.imagery_asset())
@@ -510,10 +514,20 @@ class LabelClientDock(QDockWidget):
         )
         self.imagery_hide_button.clicked.connect(self.imageryHideSelectedRequested)
         visibility.addWidget(self.imagery_hide_button)
-        self.imagery_show_all_button = QPushButton("Show all images", group)
-        self.imagery_show_all_button.clicked.connect(self.imageryShowAllRequested)
-        visibility.addWidget(self.imagery_show_all_button)
+        self.imagery_show_selected_button = QPushButton("Show selected images", group)
+        self.imagery_show_selected_button.setToolTip(
+            "Draw the images of the selected footprints in the imagery layer, even one "
+            "wholly under newer images, which then downloads as you view it."
+        )
+        self.imagery_show_selected_button.clicked.connect(self.imageryShowSelectedRequested)
+        visibility.addWidget(self.imagery_show_selected_button)
         layout.addLayout(visibility)
+        self.imagery_show_all_button = QPushButton("Show all images", group)
+        self.imagery_show_all_button.setToolTip(
+            "Draw every image, those wholly under newer images too."
+        )
+        self.imagery_show_all_button.clicked.connect(self.imageryShowAllRequested)
+        layout.addWidget(self.imagery_show_all_button)
 
         self.imagery_cache_label = QLabel("", group)
         self.imagery_cache_label.setWordWrap(True)
@@ -789,6 +803,7 @@ class LabelClientDock(QDockWidget):
             self.imagery_footprints_button,
             self.imagery_stream_button,
             self.imagery_hide_button,
+            self.imagery_show_selected_button,
             self.imagery_show_all_button,
         ):
             widget.setEnabled(available)

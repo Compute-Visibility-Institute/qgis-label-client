@@ -9,8 +9,10 @@ import zipfile
 from types import SimpleNamespace
 
 import pytest
+from cover_helpers import NEW, OLD, boxes_cover, capture, tile_at
 
 from qgis_label_client import imagerystream
+from qgis_label_client.core import imagerysource as rules
 from qgis_label_client.core.assets import SignedAsset
 from qgis_label_client.core.errors import BackendError
 from qgis_label_client.core.streaming import (
@@ -112,3 +114,199 @@ def test_project_files_are_read_whether_zipped_or_not(tmp_path):
     assert imagerystream._project_text(str(zipped)) == "<qgis>zipped</qgis>"
     assert imagerystream._project_text(str(tmp_path / "missing.qgz")) == ""
     assert imagerystream._project_text("") == ""
+
+
+# --- images under newer images ------------------------------------------------------------
+
+
+class FakeGroup:
+    def __init__(self) -> None:
+        self.properties: dict = {}
+        self.layers: list = []
+
+    def setCustomProperty(self, key, value):  # noqa: N802 - Qt naming
+        self.properties[key] = value
+
+    def customProperty(self, key, default=None):  # noqa: N802
+        return self.properties.get(key, default)
+
+    def setExpanded(self, _expanded):  # noqa: N802
+        pass
+
+    def children(self):
+        return list(self.layers)
+
+    def insertLayer(self, index, layer):  # noqa: N802
+        self.layers.insert(index, layer)
+
+
+class FakeRoot:
+    def __init__(self) -> None:
+        self.groups: list[FakeGroup] = []
+
+    def findGroups(self, _recursive=False):  # noqa: N802
+        return list(self.groups)
+
+    def children(self):
+        return []
+
+    def insertGroup(self, _index, _name):  # noqa: N802
+        group = FakeGroup()
+        self.groups.append(group)
+        return group
+
+
+class FakeProject:
+    """Project entries and a layer tree, which is all the imagery choices touch."""
+
+    def __init__(self) -> None:
+        self.entries: dict = {}
+        self.root = FakeRoot()
+
+    def readEntry(self, scope, key, default=""):  # noqa: N802
+        return self.entries.get((scope, key), default), (scope, key) in self.entries
+
+    def writeEntry(self, scope, key, value):  # noqa: N802
+        self.entries[(scope, key)] = value
+        return True
+
+    def mapLayers(self):  # noqa: N802
+        return {}
+
+    def mapLayer(self, _layer_id):  # noqa: N802
+        return None
+
+    def layerTreeRoot(self):  # noqa: N802
+        return self.root
+
+    def addMapLayer(self, layer, _add_to_legend=True):  # noqa: N802
+        return layer
+
+
+#: An older image from a lone GeoTIFF, wholly under a newer image's pixel outline.
+COVERED = capture(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False)
+COVER = capture(2, NEW, (-30.05, 9.95, -29.85, 10.15))
+
+
+@pytest.fixture
+def combined(monkeypatch):
+    """A combined layer with GDAL replaced: each tile records which images it would read."""
+    project = FakeProject()
+    monkeypatch.setattr(imagerystream, "QgsProject", SimpleNamespace(instance=lambda: project))
+    messages: list[str] = []
+    plugin = SimpleNamespace(
+        _message=lambda text, *args, **kwargs: messages.append(text),
+        _fail=lambda text: messages.append(text),
+        dock=None,
+    )
+    instance = imagerystream.ImageryStreaming(plugin)
+    instance._cover_factory = lambda: boxes_cover
+    instance._service = SimpleNamespace(check_open=lambda: None)
+    instance._proxy = SimpleNamespace(port=8123, token="tok")
+    read: list[str] = []
+
+    def render(sources, _bounds, *, cover=None, hidden=()):
+        # What GDAL would open, given that the image hiding the others opens.
+        read.extend(
+            rules.parse_source(source).capture_id
+            for index, source in enumerate(sources)
+            if index not in hidden
+        )
+        return b"PNG"
+
+    monkeypatch.setattr(imagerystream.imagerymosaic, "render", render)
+    monkeypatch.setattr(imagerystream.imagerymosaic, "empty_tile", lambda: b"EMPTY")
+    instance._records = (COVERED, COVER)
+    instance._rebuild_index()
+    return SimpleNamespace(
+        streaming=instance, read=read, messages=messages, project=project, plugin=plugin
+    )
+
+
+def _draw_tiles(streaming) -> None:
+    """Every zoom-16 tile across the covered image, as the canvas would ask for them."""
+    for lon in (-29.999, -29.95, -29.901):
+        for lat in (10.001, 10.05, 10.099):
+            z, x, y = tile_at(lon, lat)
+            streaming._render_tile(rules.TileRef("visual", streaming._generation, z, x, y))
+
+
+def test_a_covered_image_is_never_fetched_while_off(combined):
+    _draw_tiles(combined.streaming)
+    assert COVER.capture_id in combined.read
+    assert COVERED.capture_id not in combined.read
+    assert combined.streaming._covered == {COVERED.capture_id}
+    # Its outline is drawn grey, like an image somebody left out.
+    assert COVERED.capture_id in combined.streaming._index.hidden
+
+
+def test_turning_a_covered_image_on_fetches_it(combined):
+    combined.streaming.show_images([COVERED.capture_id])
+    _draw_tiles(combined.streaming)
+    assert COVERED.capture_id in combined.read
+    assert "under newer images" in combined.messages[-1]
+    assert combined.streaming._covered == frozenset()
+
+
+def test_show_all_fetches_covered_images_too(combined):
+    combined.streaming.show_all()
+    _draw_tiles(combined.streaming)
+    assert COVERED.capture_id in combined.read
+    assert "1 image(s) under newer images" in combined.messages[-1]
+
+
+def test_hiding_the_cover_brings_back_what_it_covered(combined):
+    combined.streaming.hide_images([COVER.capture_id])
+    _draw_tiles(combined.streaming)
+    assert combined.read and set(combined.read) == {COVERED.capture_id}
+
+
+def test_a_choice_survives_a_new_catalog_and_a_reopened_project(combined):
+    streaming = combined.streaming
+    streaming.show_images([COVERED.capture_id])
+    # The catalog is read again, as on Connect: new records, the same images.
+    streaming._records = (capture(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False), COVER)
+    streaming._rebuild_index()
+    assert COVERED.capture_id not in streaming._index.hidden
+    # The project is saved and opened again in another session.
+    again = imagerystream.ImageryStreaming(combined.plugin)
+    again._cover_factory = lambda: boxes_cover
+    again._records = (COVERED, COVER)
+    again._load_choices()
+    assert COVERED.capture_id not in again._index.hidden
+    # Hidden again, it stays hidden even once nothing covers it.
+    again.hide_images([COVERED.capture_id])
+    again._records = (COVERED,)
+    again._rebuild_index()
+    assert COVERED.capture_id in again._index.hidden
+
+
+def test_images_streamed_together_are_stacked_newest_on_top(combined, monkeypatch):
+    created: list[str] = []
+
+    class FakeRaster:
+        def __init__(self, _source, name, _provider):
+            self._name = name
+            created.append(name)
+
+        def isValid(self):  # noqa: N802
+            return True
+
+        def name(self):
+            return self._name
+
+        def setCustomProperty(self, *_args):  # noqa: N802
+            pass
+
+    monkeypatch.setattr(imagerystream, "QgsRasterLayer", FakeRaster)
+    probe = imagerystream.Probe(width=512, height=512, overviews=(), pixel_size_m=None)
+    middle = capture(3, "2025-06-01T00:00:00+00:00", (-30.0, 10.0, -29.9, 10.1))
+    # The API answers newest first.
+    results = [
+        (record, AssetRef(record.capture_id, "analysis"), probe, "")
+        for record in (COVER, middle, COVERED)
+    ]
+    combined.streaming._add_streamed(combined.streaming._proxy, results, "analysis", 0)
+    (group,) = combined.project.root.groups
+    top_down = [layer.name() for layer in group.layers]
+    assert top_down == [rules.layer_name(r, "analysis") for r in (COVER, middle, COVERED)]

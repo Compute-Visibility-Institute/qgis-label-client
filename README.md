@@ -446,15 +446,33 @@ into QGIS as ordinary raster layers, without downloading whole files.
 - **Add imagery layer** with *Visual (RGB)* or *NIR false colour* adds one layer,
   *CVI imagery · Visual* (or *· NIR*), that draws every image you can access. It is
   fetched tile by tile for the view, from about 1:550,000 inwards (as in the web
-  viewer); finer images draw on top, and newer ones win ties. A label drawn over it
-  defaults its valid-from date to the image under the middle of the view.
+  viewer). Newer images draw on top, whatever their resolution; between images taken at
+  the same instant the finer one is on top, then the capture id decides. A label drawn
+  over it defaults its valid-from date to the image under the middle of the view.
+- **An image wholly under newer images starts off**, and nothing of it is downloaded:
+  its outline is grey, like an image you left out. The rule is the web viewer's
+  (labeling-platform#104):
+  - only a *pixel outline* covers. The platform marks one in the capture's STAC
+    properties, `cvi:footprint_is_valid_pixel_outline: true` (or, on older captures,
+    a `cvi:footprint` record from reading a Maxar `PIXEL_SHAPE`). An image known only by
+    its georeferenced box -- a lone GeoTIFF, whose corners may be empty -- never covers,
+    though it can be covered. A server that does not say is read as boxes, so nothing
+    starts off;
+  - only images that are drawn cover: on, with that rendering, and not refused. Turning
+    off the image that covered another brings that one back;
+  - a gap of up to 0.25 m between covering outlines counts as rounding.
+
+  Where one image's outline holds a whole tile, the images under it are not read for
+  that tile either, unless that image cannot be drawn.
 - **Hide selected images** leaves the selected footprints' images out of that layer (their
-  outlines turn grey); **Show all images** brings them back. The choice is saved in the
-  project.
+  outlines turn grey). **Show selected images** draws them, even one under newer images,
+  which is then downloaded as you view it, as before. **Show all images** draws every
+  image, those under newer images too. These choices are saved in the project and kept
+  when the catalog is read again.
 - **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
   none selected, the newest images in view (up to six) -- as separate layers with their raw
-  bands, for band combinations and stretches. Labels drawn over one default their
-  valid-from date to its acquisition time.
+  bands, for band combinations and stretches, the newest on top. Labels drawn over one
+  default their valid-from date to its acquisition time.
 - **Clear imagery cache** empties the cache described below.
 
 How it works. The plugin runs a small server on `127.0.0.1`. A separate image layer is a
@@ -842,6 +860,8 @@ qgis_label_client/
 ├── layers.py        OAPIF layer creation and registry-driven configuration
 ├── imagery.py       raster source re-pointing
 ├── imagerystream.py streamed imagery: proxy lifecycle, footprints, streamed layers
+├── imagerycover.py  which images newer images cover, with GEOS
+├── imagerymosaic.py one tile of the combined imagery layer, drawn with GDAL
 ├── qa.py            coverage check
 ├── publish.py       local-layer reading, reprojection and the publish task
 ├── publishdialog.py the preview, and the results summary
@@ -891,6 +911,16 @@ so the same tests exercise the real API.
 
 There are **no imagery fixtures and there never will be**, and no test touches the network:
 the imagery stream tests use bytes in memory and drive the HTTP handler over a socket pair.
+
+Two test files need QGIS's own libraries and are skipped without them:
+`test_imagerycover_geos.py` (which images cover which, by GEOS) and
+`test_imagerymosaic_gdal.py` (tiles drawn by GDAL from flat colours made in memory). On
+macOS, with pytest installed into a directory of its own:
+
+```bash
+PYTHONPATH=<that directory> /Applications/QGIS.app/Contents/MacOS/python -m pytest \
+    tests/test_imagerycover_geos.py tests/test_imagerymosaic_gdal.py
+```
 
 ---
 

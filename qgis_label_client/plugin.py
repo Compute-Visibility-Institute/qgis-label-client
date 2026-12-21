@@ -394,6 +394,7 @@ class LabelClientPlugin:
         self.dock.imageryStreamRequested.connect(self.imagery.stream_requested)
         self.dock.imageryCacheClearRequested.connect(self.imagery.clear_cache)
         self.dock.imageryHideSelectedRequested.connect(self.imagery.hide_selected)
+        self.dock.imageryShowSelectedRequested.connect(self.imagery.show_selected)
         self.dock.imageryShowAllRequested.connect(self.imagery.show_all)
 
     def _restore_settings(self) -> None:

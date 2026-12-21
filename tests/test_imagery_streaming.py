@@ -577,25 +577,37 @@ def _record(capture: str, gsd, acquired: str, west: float, assets=("visual",)):
     )
 
 
-def test_the_combined_layer_draws_finer_and_newer_images_on_top():
-    coarse = _record("c" * 8 + REF.capture_id[8:], 1.5, "2026-06-01T00:00:00+00:00", 113.0)
+def test_the_combined_layer_draws_newer_images_on_top_whatever_their_resolution():
+    coarse_new = _record("c" * 8 + REF.capture_id[8:], 1.5, "2026-06-01T00:00:00+00:00", 113.0)
     fine_old = _record("a" * 8 + REF.capture_id[8:], 0.3, "2025-01-01T00:00:00+00:00", 113.0)
-    fine_new = _record("b" * 8 + REF.capture_id[8:], 0.3, "2026-01-01T00:00:00+00:00", 113.0)
-    undated = _record("d" * 8 + REF.capture_id[8:], None, "2026-09-01T00:00:00+00:00", 113.0)
+    fine_mid = _record("b" * 8 + REF.capture_id[8:], 0.3, "2026-01-01T00:00:00Z", 113.0)
+    undated = _record("d" * 8 + REF.capture_id[8:], 0.1, "", 113.0)
     elsewhere = _record("e" * 8 + REF.capture_id[8:], 0.3, "2026-01-01T00:00:00+00:00", 120.0)
     nir_only = _record(
         "f" * 8 + REF.capture_id[8:], 0.1, "2026-01-01T00:00:00+00:00", 113.0, ("nir",)
     )
-    index = rules.MosaicIndex((fine_new, coarse, elsewhere, fine_old, undated, nir_only))
+    index = rules.MosaicIndex((fine_mid, coarse_new, elsewhere, fine_old, undated, nir_only))
 
     drawn = index.covering((113.2, 40.2, 113.4, 40.4), "visual")
-    assert drawn == [undated, coarse, fine_old, fine_new]  # bottom first
-    assert index.at(113.5, 40.5, "visual") == fine_new
+    # Bottom first: an undated image is the oldest; a coarse image is on top when newer.
+    assert drawn == [undated, fine_old, fine_mid, coarse_new]
+    assert index.at(113.5, 40.5, "visual") == coarse_new
     assert index.at(113.5, 40.5, "nir") == nir_only
     assert index.at(150.0, 40.5, "visual") is None
 
-    hidden = rules.MosaicIndex(index.records, frozenset({fine_new.capture_id}))
-    assert hidden.at(113.5, 40.5, "visual") == fine_old
+    hidden = rules.MosaicIndex(index.records, frozenset({coarse_new.capture_id}))
+    assert hidden.at(113.5, 40.5, "visual") == fine_mid
+
+
+def test_images_of_the_same_instant_put_the_finer_on_top_then_go_by_capture_id():
+    when = "2026-03-01T02:00:00+00:00"
+    # The same instant written two ways is still the same instant.
+    coarse = _record("a" * 8 + REF.capture_id[8:], 0.5, "2026-03-01T04:00:00+02:00", 113.0)
+    fine = _record("b" * 8 + REF.capture_id[8:], 0.3, when, 113.0)
+    unknown = _record("0" * 8 + REF.capture_id[8:], None, when, 113.0)
+    first = _record("1" * 8 + REF.capture_id[8:], 0.3, when, 113.0)
+    order = sorted((fine, coarse, first, unknown), key=rules.stack_key)
+    assert order == [unknown, coarse, first, fine]
 
 
 def test_the_catalog_gives_each_capture_its_bounds_and_outline():
@@ -613,6 +625,55 @@ def test_the_catalog_gives_each_capture_its_bounds_and_outline():
     (record,), _next, _total = rules.parse_catalog(document)
     assert record.bounds == (113.0, 40.0, 113.2, 40.3)
     assert len(record.rings) == 1 and record.rings[0][0] == (113.0, 40.0)
+    assert record.shape == record.rings
+
+
+def _catalog_feature(stac: dict, geometry: dict | None = None) -> dict:
+    square = [[[10.0, 0.0], [10.1, 0.0], [10.1, 0.1], [10.0, 0.1], [10.0, 0.0]]]
+    return {
+        "geometry": geometry or {"type": "Polygon", "coordinates": square},
+        "properties": {"capture_id": REF.capture_id, "properties": stac, "assets": {}},
+    }
+
+
+@pytest.mark.parametrize(
+    ("stac", "outline"),
+    [
+        # What the platform writes for a Maxar delivery's PIXEL_SHAPE, old and new.
+        ({rules.OUTLINE_FLAG: True}, True),
+        ({rules.OUTLINE_SOURCE: {"parts": 1}}, True),
+        # A lone GeoTIFF's georeferenced box -- a SkyWatch import, a PlanetScope request.
+        ({rules.OUTLINE_FLAG: False, rules.OUTLINE_SOURCE: {"parts": 1}}, False),
+        ({"cvi:footprint_method": "georeferenced_bbox", rules.OUTLINE_FLAG: False}, False),
+        # A backend that says nothing, or says it in a way nobody wrote.
+        ({}, False),
+        ({rules.OUTLINE_FLAG: "true"}, False),
+    ],
+)
+def test_only_a_geometry_marked_as_a_pixel_outline_is_one(stac, outline):
+    (record,), _next, _total = rules.parse_catalog({"features": [_catalog_feature(stac)]})
+    assert record.outline is outline
+
+
+def test_an_outline_that_cannot_be_read_whole_is_no_outline():
+    point = {"type": "Point", "coordinates": [10.0, 0.0]}
+    (record,), _, _ = rules.parse_catalog(
+        {"features": [_catalog_feature({rules.OUTLINE_FLAG: True}, point)]}
+    )
+    assert record.outline is False
+    outer = [[10.0, 0.0], [10.1, 0.0], [10.1, 0.1], [10.0, 0.1], [10.0, 0.0]]
+    hole = [[10.02, 0.02], [10.08, 0.02], [10.08, 0.08], [10.02, 0.02]]
+    with_hole = {"type": "Polygon", "coordinates": [outer, hole]}
+    (record,), _, _ = rules.parse_catalog(
+        {"features": [_catalog_feature({rules.OUTLINE_FLAG: True}, with_hole)]}
+    )
+    assert record.outline is True and len(record.shape) == 2 and len(record.rings) == 1
+    broken = {"type": "Polygon", "coordinates": [outer, [[10.02, 0.02], [10.08, 0.02]]]}
+    (record,), _, _ = rules.parse_catalog(
+        {"features": [_catalog_feature({rules.OUTLINE_FLAG: True}, broken)]}
+    )
+    assert record.outline is False and record.shape == ()
+    assert record.bounds == (10.0, 0.0, 10.1, 0.1)
 
 
 def test_rendered_tiles_are_kept_in_memory_least_recently_used_first():

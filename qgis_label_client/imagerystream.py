@@ -17,7 +17,10 @@ Never a whole image. GDAL reads the COG header, chooses the pyramid level that m
 the zoom and reads only the tiles in view; those ranges are all that reaches the disk
 cache, which is capped (1 GB by default) and evicts least-recently-used chunks. A layer
 whose pyramid is too shallow to be read cheaply from far away is limited to the scales
-where it is (:func:`~.core.imagerysource.zoom_out_limit`).
+where it is (:func:`~.core.imagerysource.zoom_out_limit`). In the combined layer, an image
+wholly under newer images is not read at all until somebody turns it on
+(:func:`~.core.imagerysource.resolve_stack`, :mod:`.imagerycover`), and a tile inside one
+image's pixel outline reads nothing under it.
 
 THREADS, AND THE MAIN THREAD IN PARTICULAR
 
@@ -69,7 +72,7 @@ from qgis.PyQt.QtCore import QByteArray, QEventLoop, QObject, QTimer, QUrl, pyqt
 from qgis.PyQt.QtNetwork import QNetworkRequest
 from qgis.PyQt.QtXml import QDomDocument
 
-from . import auth, client, imagerymosaic, netreset, network, validtime
+from . import auth, client, imagerycover, imagerymosaic, netreset, network, validtime
 from .core import imagerysource as rules
 from .core.assets import ASSET_KEY_PROPERTY, CAPTURED_AT_PROPERTY
 from .core.chunkcache import ChunkCache
@@ -149,9 +152,11 @@ _FOOTPRINT_FIELDS = (
 #: Names of the combined layer, by rendering.
 MOSAIC_NAMES = {"visual": "CVI imagery · Visual", "nir": "CVI imagery · NIR"}
 
-#: Where the left-out images are remembered: in the project, beside its layers.
+#: Where choices about images are remembered: in the project, beside its layers. Images
+#: somebody left out, and images somebody turned on although newer images cover them.
 _PROJECT_SCOPE = "cvi-label-client"
 _HIDDEN_KEY = "imagery_hidden"
+_SHOWN_KEY = "imagery_shown"
 
 #: Footprints get a marker at their centre when zoomed out past this scale, so a 3 km
 #: scene is still findable on a map of the whole country.
@@ -506,12 +511,19 @@ class ImageryStreaming:
         #: ids asked for meanwhile, reopened when that task ends.
         self._reopening: set[str] = set()
         self._reopen_queued: set[str] = set()
-        # The combined layer: the catalog it draws from, what is left out of it, and a
-        # generation in its tile URLs that moves whenever what it shows changes, so QGIS
-        # never keeps drawing tiles it cached from before.
+        # The combined layer: the catalog it draws from, what somebody turned off or on,
+        # and a generation in its tile URLs that moves whenever what it shows changes, so
+        # QGIS never keeps drawing tiles it cached from before.
         self._records: tuple[CaptureRecord, ...] | None = None
         self._hidden: set[str] = set()
+        self._shown: set[str] = set()
         self._refused: set[str] = set()
+        #: Images off only because newer images cover them, and nobody turned them on.
+        self._covered: frozenset[str] = frozenset()
+        #: Answers which images cover which, for one catalog; a new catalog, a new one.
+        self._cover_factory: Callable[[], rules.CoverTest] = imagerycover.CoverCheck
+        self._cover_test: rules.CoverTest | None = None
+        self._cover_records: tuple[CaptureRecord, ...] | None = None
         self._index = rules.MosaicIndex()
         self._generation = 1
         self._tiles = rules.TileMemory()
@@ -837,7 +849,7 @@ class ImageryStreaming:
         self._reopen(stale)
 
     def on_project_read(self) -> None:
-        self._load_hidden()
+        self._load_choices()
         if mosaic_layers():
             # The saved tile URL names no live port or token; give it this session's.
             self._refresh_mosaic_layers()
@@ -1100,10 +1112,11 @@ class ImageryStreaming:
         def done(result):
             records, total = result
             self._records = tuple(records)
+            # First, so the footprints are filled knowing which images are covered.
+            self._rebuild_index()
             layer = None
             if footprints or footprints_layer() is not None:
                 layer = self._fill_footprints(records)
-            self._rebuild_index()
             self._bump_mosaic()
             if announce and layer is not None:
                 shown = sum(1 for record in records if record.footprint_wkt)
@@ -1113,7 +1126,8 @@ class ImageryStreaming:
                     else ""
                 )
                 self.plugin._message(
-                    f"Showing {shown} imagery footprint(s) in {layer.name()!r}.{more}",
+                    f"Showing {shown} imagery footprint(s) in {layer.name()!r}.{more}"
+                    f"{self._covered_text()}",
                     Qgis.MessageLevel.Success,
                     escape=True,
                 )
@@ -1152,7 +1166,7 @@ class ImageryStreaming:
                     record.platform,
                     record.gsd,
                     ",".join(record.assets),
-                    0 if record.capture_id in self._hidden | self._refused else 1,
+                    0 if record.capture_id in self._index.hidden else 1,
                 ]
             )
             feature.setGeometry(QgsGeometry.fromWkt(record.footprint_wkt))
@@ -1290,6 +1304,9 @@ class ImageryStreaming:
         project = QgsProject.instance()
         broken = {ref: layer for layer, ref in streamed_layers(project) if not _usable(layer)}
         added, repaired, problems, limited = [], [], [], []
+        # Each new layer goes on top of the group, so the oldest goes in first: the newest
+        # capture ends up on top, the order the combined layer draws in.
+        results = sorted(results, key=lambda result: rules.stack_key(result[0]))
         for record, ref, found_probe, problem in results:
             name = record.title or record.stac_id
             if problem or found_probe is None:
@@ -1423,8 +1440,9 @@ class ImageryStreaming:
         first = f"Added {layer.name()!r}" if added else f"{layer.name()!r} is on"
         self.plugin._message(
             f"{first}: every image you can access, drawn when zoomed in past "
-            f"1:{scale:,.0f}, finer images on top. Only the tiles in view are downloaded. "
-            "Select footprints and use Hide selected images to leave some out.",
+            f"1:{scale:,.0f}, newer images on top. Only the tiles in view are downloaded. "
+            "Select footprints and use Hide or Show selected images to choose."
+            f"{self._covered_text()}",
             Qgis.MessageLevel.Success,
             escape=True,
         )
@@ -1459,8 +1477,26 @@ class ImageryStreaming:
         self._refresh_mosaic_layers()
 
     def _rebuild_index(self) -> None:
+        """Work out what the combined layer draws. Main thread; once per change, not per tile.
+
+        Which images cover which is asked of GEOS only for images whose covers changed:
+        the answers are kept for as long as the catalog is the same one.
+        """
+        records = self._records or ()
+        if self._cover_test is None or self._cover_records is not records:
+            self._cover_test = self._cover_factory()
+            self._cover_records = records
+        choices = dict.fromkeys(self._hidden, False)
+        choices.update(dict.fromkeys(self._shown, True))
+        states = rules.resolve_stack(records, choices, self._cover_test, unusable=self._refused)
+        self._covered = frozenset(
+            capture_id for capture_id, state in states.items() if state.covered and not state.shown
+        )
+        left_out = {capture_id for capture_id, state in states.items() if not state.shown}
         self._index = rules.MosaicIndex(
-            self._records or (), frozenset(self._hidden | self._refused)
+            records,
+            frozenset(left_out | self._hidden | self._refused),
+            frozenset(self._shown),
         )
         self._update_footprint_shown()
 
@@ -1476,61 +1512,122 @@ class ImageryStreaming:
         if cached is not None:
             return cached
         index, generation = self._index, self._generation
-        records = index.covering(rules.tile_bounds_wgs84(tile.z, tile.x, tile.y), tile.asset)
+        plan = index.tile(rules.tile_bounds_wgs84(tile.z, tile.x, tile.y), tile.asset)
         body = None
-        if records:
+        if plan.records:
             sources = [
                 rules.layer_source(proxy.port, proxy.token, AssetRef(record.capture_id, tile.asset))
-                for record in records
+                for record in plan.records
             ]
-            body = imagerymosaic.render(sources, rules.tile_bounds_3857(tile.z, tile.x, tile.y))
+            body = imagerymosaic.render(
+                sources,
+                rules.tile_bounds_3857(tile.z, tile.x, tile.y),
+                cover=plan.cover,
+                hidden=plan.hidden,
+            )
         body = body or imagerymosaic.empty_tile()
         if tile.generation == generation:
             self._tiles.put(tile, body)
         return body
 
-    # --- leaving images out -----------------------------------------------------------------
+    # --- turning images off and on ------------------------------------------------------------
+
+    def _selected_ids(self) -> list[str]:
+        layer = footprints_layer()
+        if layer is None:
+            return []
+        records = (_record_from_feature(feature) for feature in layer.selectedFeatures())
+        return [record.capture_id for record in records if record is not None]
+
+    def _covered_text(self) -> str:
+        """A line on the images that start off, for messages: empty when there are none."""
+        if not self._covered:
+            return ""
+        return (
+            f" {len(self._covered)} image(s) wholly under newer images start off and are "
+            "not downloaded; their outlines are grey. Select one and use Show selected "
+            "images to draw it anyway."
+        )
 
     def hide_selected(self) -> None:
-        layer = footprints_layer()
-        records = (
-            [r for r in (_record_from_feature(f) for f in layer.selectedFeatures()) if r]
-            if layer is not None
-            else []
-        )
-        if not records:
+        capture_ids = self._selected_ids()
+        if not capture_ids:
             self.plugin._fail("Select footprints in the Imagery footprints layer first.")
             return
-        self._hidden.update(record.capture_id for record in records)
-        self._save_hidden()
-        self._rebuild_index()
-        self._bump_mosaic()
+        self.hide_images(capture_ids)
+
+    def show_selected(self) -> None:
+        capture_ids = self._selected_ids()
+        if not capture_ids:
+            self.plugin._fail("Select footprints in the Imagery footprints layer first.")
+            return
+        self.show_images(capture_ids)
+
+    def hide_images(self, capture_ids: Iterable[str]) -> None:
+        """Leave these images out of the combined layer, whatever covers them."""
+        wanted = set(capture_ids)
+        self._shown.difference_update(wanted)
+        self._hidden.update(wanted)
+        self._choices_changed()
         self.plugin._message(
-            f"Left {len(records)} image(s) out of the imagery layer; their outlines turn "
-            "grey. Show all images brings them back."
+            f"Left {len(wanted)} image(s) out of the imagery layer; their outlines turn "
+            "grey. Show selected images or Show all images brings them back."
         )
+
+    def show_images(self, capture_ids: Iterable[str]) -> None:
+        """Draw these images, even under newer images: then they are downloaded as viewed."""
+        wanted = set(capture_ids)
+        covered = len(wanted & self._covered)
+        self._hidden.difference_update(wanted)
+        self._shown.update(wanted)
+        self._choices_changed()
+        under = (
+            f" {covered} of them are under newer images: they are now downloaded as you "
+            "view them, although the newer images hide them."
+            if covered
+            else ""
+        )
+        self.plugin._message(f"The imagery layer draws the {len(wanted)} image(s).{under}")
 
     def show_all(self) -> None:
+        """Draw every image, those under newer images too, as a tick on each would."""
         count = len(self._hidden)
+        covered = len(self._covered)
         self._hidden.clear()
-        self._save_hidden()
+        self._shown.update(record.capture_id for record in self._records or ())
+        self._choices_changed()
+        under = (
+            f" That includes {covered} image(s) under newer images, now downloaded as you "
+            "view them; select them and use Hide selected images to leave them out again."
+            if covered
+            else ""
+        )
+        self.plugin._message(
+            f"The imagery layer draws every image again ({count} brought back).{under}"
+        )
+
+    def _choices_changed(self) -> None:
+        self._save_choices()
         self._rebuild_index()
         self._bump_mosaic()
-        self.plugin._message(f"The imagery layer draws every image again ({count} brought back).")
 
-    def _load_hidden(self) -> None:
-        try:
-            value, _found = QgsProject.instance().readEntry(_PROJECT_SCOPE, _HIDDEN_KEY, "")
-        except (TypeError, ValueError):
-            value = ""
-        text = value if isinstance(value, str) else ""
-        self._hidden = {part for part in text.split(",") if rules.valid_capture_id(part)}
+    def _load_choices(self) -> None:
+        def read(key: str) -> set[str]:
+            try:
+                value, _found = QgsProject.instance().readEntry(_PROJECT_SCOPE, key, "")
+            except (TypeError, ValueError):
+                value = ""
+            text = value if isinstance(value, str) else ""
+            return {part for part in text.split(",") if rules.valid_capture_id(part)}
+
+        self._hidden = read(_HIDDEN_KEY)
+        self._shown = read(_SHOWN_KEY) - self._hidden
         self._rebuild_index()
 
-    def _save_hidden(self) -> None:
-        QgsProject.instance().writeEntry(
-            _PROJECT_SCOPE, _HIDDEN_KEY, ",".join(sorted(self._hidden))
-        )
+    def _save_choices(self) -> None:
+        project = QgsProject.instance()
+        project.writeEntry(_PROJECT_SCOPE, _HIDDEN_KEY, ",".join(sorted(self._hidden)))
+        project.writeEntry(_PROJECT_SCOPE, _SHOWN_KEY, ",".join(sorted(self._shown)))
 
     def _update_footprint_shown(self) -> None:
         layer = footprints_layer()
@@ -1539,7 +1636,7 @@ class ImageryStreaming:
         field = layer.fields().indexOf("shown")
         if field < 0:
             return
-        left_out = self._hidden | self._refused
+        left_out = self._index.hidden
         changes = {
             feature.id(): {field: 0 if feature["capture_id"] in left_out else 1}
             for feature in layer.getFeatures()
