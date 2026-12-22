@@ -449,7 +449,8 @@ into QGIS as ordinary raster layers, without downloading whole files.
   viewer). Newer images draw on top, whatever their resolution; between images taken at
   the same instant the finer one is on top, then the capture id decides. A label drawn
   over it defaults its valid-from date to the image drawn at the middle of the view: the
-  topmost one whose footprint holds that point, not one with a hole there.
+  topmost one whose footprint holds that point, not one with a hole there, nor one that
+  cannot be read just now.
 - **An image wholly under newer images starts off**, and nothing of it is downloaded:
   its outline is grey, like an image you left out. The rule is the web viewer's
   (labeling-platform#104):
@@ -463,8 +464,11 @@ into QGIS as ordinary raster layers, without downloading whole files.
   - only images that are drawn cover: on, with that rendering, not refused, and not
     failing. When storage or the server fails an image, or GDAL cannot read it, the
     images under it are drawn until it can be drawn again: it is tried again after half
-    a minute, then at longer and longer intervals up to 15 minutes, and at the next
-    sign-in. Turning off the image that covered another brings that one back;
+    a minute, then, for as long as it stays unreadable, at longer and longer intervals
+    up to 15 minutes, and at the next sign-in. The wait is each image's own: one that
+    was drawn again and fails later waits half a minute again, and does not wait for an
+    image that stays unreadable. Turning off the image that covered another brings that
+    one back;
   - each covering outline reaches 0.25 m beyond itself, for rounding: an image's edge
     may stand that far outside the outline over it, and a seam between two outlines over
     it is closed up to 0.5 m;
@@ -472,9 +476,11 @@ into QGIS as ordinary raster layers, without downloading whole files.
     only the image's corners, and a long edge drawn straight between them in degrees lies
     off the pixels' own edge: about 4 m at the middle of 15 km east-west at 41°N, 2 cm
     over a kilometre. A band that wide along each long edge does not count. An edge that
-    another outline has too, corner for corner, loses nothing: two tiles of one delivery
-    cover what lies across the edge they share, and an image retaken over the same area
-    is covered by the newer one. Here the plugin is stricter than the web viewer, which
+    another outline has too, corner for corner, loses nothing: two tiles of one delivery,
+    one on either side of the edge they share, cover what lies across it, and an image
+    retaken over the same area is covered by the newer one. Two covering images on the
+    same side of an edge -- two retakes with one outline, both drawn -- do not do this
+    for each other. Here the plugin is stricter than the web viewer, which
     leaves no such band; an outline the platform traced from the pixels has a corner
     every few tens of metres and is read the same by both.
 
@@ -969,10 +975,15 @@ Three test files need QGIS's own libraries and are skipped without them:
 system). On macOS, with pytest installed into a directory of its own:
 
 ```bash
-PYTHONPATH=<that directory> /Applications/QGIS.app/Contents/MacOS/python -m pytest \
+PYTHONPATH=<that directory> PROJ_DATA=/Applications/QGIS.app/Contents/Resources/qgis/proj \
+    /Applications/QGIS.app/Contents/MacOS/python -m pytest \
     tests/test_imagerycover_geos.py tests/test_imagerymosaic_gdal.py \
     tests/test_dockwidget_imagery_qt.py
 ```
+
+`PROJ_DATA` says where QGIS keeps `proj.db`. QGIS sets that up for itself when it starts;
+its Python started on its own does not, and without it the tile test that turns GDAL's
+exceptions on fails with `PROJ: Cannot find proj.db`.
 
 ---
 

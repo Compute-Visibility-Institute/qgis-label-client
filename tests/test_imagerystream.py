@@ -423,7 +423,7 @@ def test_an_image_that_cannot_be_drawn_hides_nothing_until_it_can_be(combined, m
     # Storage failed the newer image: nothing was drawn, and the tiles said so.
     assert combined.read == []
     assert streaming._failing == {COVER.capture_id}
-    assert streaming._rebuild_scheduled and streaming._retry_scheduled
+    assert streaming._rebuild_scheduled and streaming._retry_due is not None
     generation = streaming._generation
     streaming._rebuild_changed()
     # The older image is drawn where the newer one would have been.
@@ -438,7 +438,7 @@ def test_an_image_that_cannot_be_drawn_hides_nothing_until_it_can_be(combined, m
     generation = streaming._generation
     streaming._retry_failing()
     assert forgotten == ["http://127.0.0.1:8123/tok/"]
-    assert streaming._failing == frozenset() and not streaming._retry_scheduled
+    assert streaming._failing == frozenset() and streaming._retry_due is None
     assert streaming._generation > generation
     assert streaming._covered == {COVERED.capture_id}
     _draw_tiles(streaming)
@@ -448,18 +448,119 @@ def test_an_image_that_cannot_be_drawn_hides_nothing_until_it_can_be(combined, m
 def test_an_image_that_stays_broken_is_retried_less_and_less_often(combined):
     streaming = combined.streaming
     _sign_in(streaming)
-    first = streaming._retry_delay_ms
-    assert first == imagerystream._RETRY_DELAY_MS
+    first = imagerystream._RETRY_DELAY_MS
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms == 2 * first
+    assert streaming._retry_delay_ms(COVER.capture_id) == first
     # A second report of the same image changes nothing and schedules nothing more.
     streaming._rebuild_scheduled = False
+    due = streaming._retry_due
     streaming._on_undrawn(COVER.capture_id)
-    assert not streaming._rebuild_scheduled and streaming._retry_delay_ms == 2 * first
+    assert not streaming._rebuild_scheduled and streaming._retry_due == due
+    # Tried again and failing again: twice the wait, each time, up to the longest.
+    streaming._retry_failing()
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._retry_delay_ms(COVER.capture_id) == 2 * first
     for _ in range(12):
         streaming._retry_failing()
         streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms == imagerystream._RETRY_DELAY_MAX_MS
+    assert streaming._retry_delay_ms(COVER.capture_id) == imagerystream._RETRY_DELAY_MAX_MS
+
+
+def test_an_image_that_fails_anew_waits_the_half_minute_again(combined):
+    """The wait grows while an image stays broken, not with every failure of a session."""
+    streaming = combined.streaming
+    _sign_in(streaming)
+    first = imagerystream._RETRY_DELAY_MS
+    for _ in range(4):
+        streaming._on_undrawn(COVER.capture_id)
+        streaming._retry_failing()
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._retry_delay_ms(COVER.capture_id) == 16 * first
+    # Tried again and drawn this time: no tile reports it. Another image failing for the
+    # first time waits the half minute, and the retry after it forgets the first.
+    streaming._retry_failing()
+    streaming._on_undrawn(COVERED.capture_id)
+    assert streaming._retry_delay_ms(COVERED.capture_id) == first
+    streaming._retry_failing()
+    assert COVER.capture_id not in streaming._retries
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._retry_delay_ms(COVER.capture_id) == first
+    # Failing long after it was tried again -- out of view until now, or mended and broken
+    # anew -- is a new failure too.
+    streaming._retry_failing()
+    streaming._retried_at -= imagerystream._STILL_BROKEN_S + 1
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._retry_delay_ms(COVER.capture_id) == first
+
+
+def test_an_image_new_to_failing_does_not_wait_for_one_that_stays_broken(combined, monkeypatch):
+    streaming = combined.streaming
+    _sign_in(streaming)
+    timers: list[tuple[int, object]] = []
+
+    def single_shot(delay, call):
+        if delay:  # not the rebuild on the next turn of the event loop
+            timers.append((delay, call))
+
+    monkeypatch.setattr(imagerystream, "QTimer", SimpleNamespace(singleShot=single_shot))
+    for _ in range(6):
+        streaming._on_undrawn(COVER.capture_id)
+        streaming._retry_failing()
+    streaming._on_undrawn(COVER.capture_id)
+    slow_wait, slow = timers[-1]
+    assert slow_wait == imagerystream._RETRY_DELAY_MAX_MS
+    # Another image fails for the first time: the retry is brought forward for both.
+    streaming._on_undrawn(COVERED.capture_id)
+    quick_wait, quick = timers[-1]
+    assert quick_wait == imagerystream._RETRY_DELAY_MS and quick is not slow
+    generation = streaming._generation
+    quick()
+    assert streaming._failing == frozenset() and streaming._generation > generation
+    # The timer it replaced has nothing left to do, though an image is failing again.
+    streaming._on_undrawn(COVER.capture_id)
+    generation = streaming._generation
+    slow()
+    assert streaming._failing == {COVER.capture_id} and streaming._generation == generation
+    # That image stayed broken: its own wait is still the longest.
+    assert timers[-1][0] == imagerystream._RETRY_DELAY_MAX_MS
+
+
+def test_a_reconnect_tries_every_failing_image_afresh(combined):
+    streaming = combined.streaming
+    _sign_in(streaming)
+    for _ in range(3):
+        streaming._on_undrawn(COVER.capture_id)
+        streaming._retry_failing()
+    streaming._on_undrawn(COVER.capture_id)
+    turn = streaming._retry_turn
+    assert streaming._forget_failing() == {COVER.capture_id}
+    assert streaming._failing == frozenset() and streaming._retry_due is None
+    # The retry that was pending has nothing left to do, and the image starts afresh.
+    generation = streaming._generation
+    streaming._retry_failing(turn)
+    assert streaming._generation == generation
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._retry_delay_ms(COVER.capture_id) == imagerystream._RETRY_DELAY_MS
+
+
+def test_a_label_takes_its_date_from_the_image_drawn_not_one_that_cannot_be(combined):
+    streaming = combined.streaming
+    _sign_in(streaming)
+    layer = SimpleNamespace(
+        customProperty=lambda name, default=None: (
+            "visual" if name == rules.MOSAIC_PROPERTY else default
+        ),
+        id=lambda: "combined",
+        name=lambda: "CVI imagery · Visual",
+    )
+    streaming._view_centre = lambda: (-29.95, 10.05)
+    assert streaming._capture_in_view(layer).stac_id == COVER.stac_id
+    # The newer image cannot be read: the older one is drawn there, and gives the date.
+    streaming._on_undrawn(COVER.capture_id)
+    streaming._rebuild_changed()
+    assert streaming._capture_in_view(layer).stac_id == COVERED.stac_id
+    streaming._retry_failing()
+    assert streaming._capture_in_view(layer).stac_id == COVER.stac_id
 
 
 def test_a_failed_draw_is_not_counted_while_signed_out_or_while_the_sign_in_is_renewed(combined):

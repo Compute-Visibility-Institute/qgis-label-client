@@ -23,10 +23,13 @@ a tile. An outline traced from the pixels has no long edges and loses nothing.
 
 No band is taken off along an edge where the bow cannot matter: where another outline in
 the question has the very same edge, corner for corner. The same two corners on the same
-grid are joined by the same line of pixels, so two tiles of one delivery leave nothing
-open along the edge they share, and an image retaken over the same area, outline for
-outline, is covered by the newer one. Only a pixel outline's edge counts for this: the
-side of a box is not where its pixels end.
+grid are joined by the same line of pixels. So two tiles of one delivery, one on either
+side of the edge they share, leave nothing open along it; and an image retaken over the
+same area, outline for outline, is covered by the newer one. Only a pixel outline's edge
+counts for this: the side of a box is not where its pixels end. And two covers on the
+same side of an edge -- two retakes with one outline, both drawn -- do not count for each
+other: both end at that one line of pixels, wherever it runs, and an image with another
+outline under them may reach past it.
 
 HOW
 
@@ -48,7 +51,6 @@ again only about the images it changes. One :class:`CoverCheck` serves one catal
 from __future__ import annotations
 
 import math
-from collections import Counter
 from collections.abc import Sequence
 from itertools import pairwise
 
@@ -111,9 +113,18 @@ def _ring(points: Sequence[tuple[float, float]]) -> QgsGeometry:
 #: An edge, whichever way round its ring walks it: its two corners to about a centimetre.
 EdgeKey = tuple[tuple[float, float], tuple[float, float]]
 
+#: A cover's long edge: its two corners as stored, how far it may lie from the pixels' own
+#: edge, and whether the image is on the left of it, read from its key's first corner to
+#: the second.
+LongEdge = tuple[tuple[float, float], tuple[float, float], float, bool]
+
+
+def _corner(point: tuple[float, float]) -> tuple[float, float]:
+    return round(point[0], 7), round(point[1], 7)
+
 
 def _edge_key(a: tuple[float, float], b: tuple[float, float]) -> EdgeKey:
-    first, second = sorted(((round(a[0], 7), round(a[1], 7)), (round(b[0], 7), round(b[1], 7))))
+    first, second = sorted((_corner(a), _corner(b)))
     return first, second
 
 
@@ -124,7 +135,7 @@ class CoverCheck:
         self._sweep_limit = sweep_limit
         self._outlines: dict[str, QgsGeometry | None] = {}
         #: Each cover's long edges, with how far each may lie from the pixels' own.
-        self._long: dict[str, dict[EdgeKey, tuple]] = {}
+        self._long: dict[str, dict[EdgeKey, LongEdge]] = {}
         #: Where a cover is sure to have pixels, and that area's rings: by cover and by
         #: which of its long edges have their band taken off.
         self._sure: dict[tuple[str, frozenset], tuple[QgsGeometry | None, tuple] | None] = {}
@@ -153,11 +164,18 @@ class CoverCheck:
             self._outlines[record.capture_id] = geometry
         return self._outlines[record.capture_id]
 
-    def _long_edges(self, record: CaptureRecord) -> dict[EdgeKey, tuple]:
+    def _long_edges(self, record: CaptureRecord) -> dict[EdgeKey, LongEdge]:
         if record.capture_id not in self._long:
-            self._long[record.capture_id] = {
-                _edge_key(a, b): (a, b, drift) for a, b, drift in rules.drifting_edges(record.shape)
-            }
+            found: dict[EdgeKey, LongEdge] = {}
+            for polygon in record.polygons:
+                for position, ring in enumerate(polygon):
+                    # The image is on the left of its outer ring walked anticlockwise,
+                    # and of a hole walked clockwise.
+                    left = rules.anticlockwise(ring) == (position == 0)
+                    for a, b, drift in rules.drifting_edges((ring,)):
+                        key = _edge_key(a, b)
+                        found[key] = (a, b, drift, left == (key[0] == _corner(a)))
+            self._long[record.capture_id] = found
         return self._long[record.capture_id]
 
     def _pixels(
@@ -188,7 +206,7 @@ class CoverCheck:
         edges = self._long_edges(record)
         bands = []
         for edge in banded:
-            a, b, drift = edges[edge]
+            a, b, drift, _left = edges[edge]
             x, y = rules.tolerance_at((a[1] + b[1]) / 2, drift)
             bands.append(_ring(rules.swept_box(a, b, x, y)))
         band = QgsGeometry.unaryUnion(bands)
@@ -207,21 +225,26 @@ class CoverCheck:
     ) -> list[tuple[QgsGeometry | None, tuple] | None]:
         """Where each cover is sure to have pixels, in this question.
 
-        No band is taken off along a long edge that another outline here -- a cover's,
-        or the image's own -- has too, corner for corner: the same corners on the same
-        grid are joined by the same line of pixels, so nothing opens along it.
+        No band is taken off along a long edge that the image's own outline has too,
+        corner for corner, or that another cover has from the other side: the same corners
+        on the same grid are joined by the same line of pixels, so nothing opens along it.
+        A cover on the same side of the edge closes nothing: it ends at that line too.
         """
         long_edges = [self._long_edges(cover) for cover in covers]
         if not any(long_edges):
             return [self._pixels(cover, frozenset()) for cover in covers]
-        times = Counter(edge for edges in long_edges for edge in edges)
+        sides = {(edge, found[3]) for edges in long_edges for edge, found in edges.items()}
         own: set[EdgeKey] = set()
         if image.outline:
             own = {_edge_key(a, b) for ring in image.shape for a, b in pairwise(ring)}
         return [
             self._pixels(
                 cover,
-                frozenset(edge for edge in edges if times[edge] == 1 and edge not in own),
+                frozenset(
+                    edge
+                    for edge, found in edges.items()
+                    if edge not in own and (edge, not found[3]) not in sides
+                ),
             )
             for cover, edges in zip(covers, long_edges, strict=True)
         ]

@@ -3,8 +3,9 @@
 These need a real QGIS: the stubs have no geometry, and must not grow one. Run inside the
 QGIS Python environment, where the stubs stand aside, e.g. on macOS::
 
-    PYTHONPATH=<a directory holding pytest> /Applications/QGIS.app/Contents/MacOS/python \
-        -m pytest tests/test_imagerycover_geos.py
+    PYTHONPATH=<a directory holding pytest> \
+        PROJ_DATA=/Applications/QGIS.app/Contents/Resources/qgis/proj \
+        /Applications/QGIS.app/Contents/MacOS/python -m pytest tests/test_imagerycover_geos.py
 
 Elsewhere they are skipped. The same cases on rectangles, without GEOS, are in
 ``test_imagery_cover_rules.py``. The tolerance cases mirror the web viewer's
@@ -228,6 +229,38 @@ def test_two_wide_tiles_of_one_delivery_leave_nothing_open_along_the_edge_they_s
     # Two outlines that merely meet there, with other corners, may leave a strip open.
     longer = capture(3, NEW, (WIDE[0] - 1_000 * EAST_METRE, middle, WIDE[2], WIDE[3]))
     assert not covered(across, south, longer)
+
+
+def test_two_covers_on_the_same_side_of_an_edge_do_not_close_it_for_each_other():
+    """Two retakes with one outline end at the same line of pixels, wherever it runs:
+    drawing the older one as well makes that line no surer for an image under both."""
+    newer, older = capture(2, NEW, WIDE), capture(3, MID, WIDE)
+    assert not covered(_inside_wide(1.0), newer)
+    assert not covered(_inside_wide(1.0), newer, older)
+    assert covered(_inside_wide(5.0), newer, older)
+
+
+def test_an_outline_that_fills_a_hole_closes_the_edge_they_share():
+    """The hole's edge has the two images on either side of it, as two tiles' has."""
+    hole = (112.01, 41.01, 112.01 + 15_000 * EAST_METRE, 41.04)
+    around = (112.0, 41.0, hole[2] + 0.01, 41.05)
+    holed = capture(
+        2,
+        NEW,
+        geometry={"type": "Polygon", "coordinates": [rectangle(around), rectangle(hole)]},
+    )
+    across = capture(
+        1, OLD, (112.05, hole[1] - 100 * METRE, 112.05 + 1_000 * EAST_METRE, hole[1] + 100 * METRE)
+    )
+    assert not covered(across, holed)
+    assert covered(across, holed, capture(3, NEW, hole))
+    # The hole walked the other way round is the same hole.
+    turned = capture(
+        4,
+        NEW,
+        geometry={"type": "Polygon", "coordinates": [rectangle(around), rectangle(hole)[::-1]]},
+    )
+    assert covered(across, turned, capture(3, NEW, hole))
 
 
 def test_parts_of_an_outline_that_overlap_cover_what_lies_across_the_overlap():

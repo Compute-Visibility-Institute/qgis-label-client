@@ -184,10 +184,17 @@ _MARKER_SCALE = 250_000
 _RECONNECT_DELAY_MS = 30_000
 
 #: Wait before the combined layer tries again an image it could not draw, and the longest
-#: that wait grows to: doubled each time, so an image that stays broken is not retried,
-#: and the layer not redrawn, every half minute for as long as QGIS is open.
+#: that wait grows to: doubled each time the same image fails again, so an image that
+#: stays broken is not retried, and the layer not redrawn, every half minute for as long
+#: as QGIS is open. The wait is each image's own: one that fails for the first time, or
+#: for the first time since it was last drawn, waits the half minute.
 _RETRY_DELAY_MS = 30_000
 _RETRY_DELAY_MAX_MS = 15 * 60_000
+
+#: An image that fails again within this long of being tried again has stayed broken. The
+#: tiles in view are drawn again at once and a read that hangs gives up within minutes,
+#: so a failure later than this is a new one: the image was out of view, or had recovered.
+_STILL_BROKEN_S = 300
 
 #: How often the catalog is read from the top when an image is added while it is read.
 CATALOG_READS = 2
@@ -557,8 +564,17 @@ class ImageryStreaming:
         #: Images a tile could not draw, for a reason that may pass: they hide nothing
         #: until they are tried again. Swapped whole; the proxy's threads read it.
         self._failing: frozenset[str] = frozenset()
-        self._retry_delay_ms = _RETRY_DELAY_MS
-        self._retry_scheduled = False
+        #: How many times running each failing image was tried again and failed again:
+        #: what its wait grows with.
+        self._retries: dict[str, int] = {}
+        #: The images the last retry tried again, and when (monotonic seconds).
+        self._retried: frozenset[str] = frozenset()
+        self._retried_at = 0.0
+        #: When the pending retry is due (monotonic seconds), or ``None`` with none
+        #: pending; and which timer is the one to act, so that a retry brought forward
+        #: leaves the later timer it replaces with nothing to do.
+        self._retry_due: float | None = None
+        self._retry_turn = 0
         self._rebuild_scheduled = False
         #: The order somebody dragged images into, top first; empty: newest on top.
         self._order: list[str] = []
@@ -750,7 +766,7 @@ class ImageryStreaming:
         if before != after:
             # Refusals belonged to the previous sign-in; this one is asked afresh.
             self._refused.clear()
-            self._failing = frozenset()
+            self._forget_failing()
         wants_reconnect = before != after or self._needs_reconnect or bool(self._styles)
         if (
             identity is not None
@@ -924,31 +940,72 @@ class ImageryStreaming:
         new -= self._refused
         if not new:
             return
+        # Failing again straight after being tried again: it waits twice as long as it
+        # did. Any other failure is a new one, and waits the half minute.
+        stayed_broken = (
+            self._retried if time.monotonic() - self._retried_at <= _STILL_BROKEN_S else frozenset()
+        )
+        for capture_id in new:
+            again = capture_id in stayed_broken
+            self._retries[capture_id] = self._retries.get(capture_id, 0) + 1 if again else 0
         self._failing = self._failing | new
         self._schedule_rebuild()
-        self._schedule_retry()
+        self._schedule_retry(min(self._retry_delay_ms(capture_id) for capture_id in new))
 
-    def _schedule_retry(self) -> None:
-        """Try the images that could not be drawn again a little later; later each time."""
-        if self._retry_scheduled:
+    def _retry_delay_ms(self, capture_id: str) -> int:
+        """How long a failing image waits to be tried again: twice as long for each time
+        running it was tried again and failed again, up to the longest wait."""
+        doublings = min(self._retries.get(capture_id, 0), 16)
+        return min(_RETRY_DELAY_MS * 2**doublings, _RETRY_DELAY_MAX_MS)
+
+    def _schedule_retry(self, delay_ms: int) -> None:
+        """Try the images that could not be drawn again in ``delay_ms``, unless a retry
+        is due sooner. Every failing image is tried at one retry: an image new to failing
+        brings forward the retry an image that stays broken is waiting for."""
+        due = time.monotonic() + delay_ms / 1000.0
+        if self._retry_due is not None and self._retry_due <= due:
             return
-        self._retry_scheduled = True
-        delay = self._retry_delay_ms
-        self._retry_delay_ms = min(delay * 2, _RETRY_DELAY_MAX_MS)
-        QTimer.singleShot(delay, self._retry_failing)
+        self._retry_due = due
+        self._retry_turn += 1
+        turn = self._retry_turn
+        QTimer.singleShot(delay_ms, lambda: self._retry_failing(turn))
 
-    def _retry_failing(self) -> None:
-        self._retry_scheduled = False
+    def _retry_failing(self, turn: int | None = None) -> None:
+        if turn is not None and turn != self._retry_turn:
+            # Brought forward, or called off, since this timer was started.
+            return
+        self._retry_due = None
         if self.closed or not self._failing or self._current() is None:
             return
         proxy = self._proxy
         if proxy is not None:
             # GDAL remembers a failed open as "file not found"; without this it never retries.
             _forget_gdal(proxy.prefix)
+        # An image tried now that fails again has stayed broken; one that was not failing
+        # this time has been drawn since, or gone out of view, and starts afresh.
+        self._retried, self._retried_at = self._failing, time.monotonic()
+        self._retries = {
+            capture_id: count
+            for capture_id, count in self._retries.items()
+            if capture_id in self._failing
+        }
         self._failing = frozenset()
         self._rebuild_index()
         # Always: the tiles drawn without those images are tried with them again.
         self._bump_mosaic()
+
+    def _forget_failing(self) -> frozenset[str]:
+        """Count no image as failing, or as having failed before: each is tried afresh.
+
+        After a sign-in, a sign-out or a reconnect. Returns the images that were failing.
+        """
+        failing, self._failing = self._failing, frozenset()
+        self._retries.clear()
+        self._retried = frozenset()
+        # A retry still pending has nothing left to try.
+        self._retry_due = None
+        self._retry_turn += 1
+        return failing
 
     def _schedule_reconnect(self) -> None:
         """Retry layers that failed to open on a server error, once, a little later."""
@@ -1155,8 +1212,7 @@ class ImageryStreaming:
         _forget_gdal(proxy.prefix)
         if combined:
             # The images that could not be drawn are tried again, and hide again.
-            failing, self._failing = self._failing, frozenset()
-            self._retry_delay_ms = _RETRY_DELAY_MS
+            failing = self._forget_failing()
             if self._records is None:
                 self._load_catalog()  # repaints the combined layer once loaded
             else:
@@ -1193,7 +1249,7 @@ class ImageryStreaming:
         # The catalog is per account too: what one may see is not what another may.
         self._records = None
         self._refused.clear()
-        self._failing = frozenset()
+        self._forget_failing()
         self._rebuild_index()
         if proxy is not None:
             _forget_gdal(proxy.prefix)
@@ -2143,7 +2199,8 @@ class ImageryStreaming:
         centre = self._view_centre() if asset else None
         if centre is None:
             return None
-        record = self._index.at(centre[0], centre[1], asset)
+        # Not an image that cannot be drawn just now: the one under it is what shows.
+        record = self._index.at(centre[0], centre[1], asset, skip=self._failing)
         if record is None:
             return None
         return CaptureRef(

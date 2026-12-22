@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Fixed
+
+- **Imagery: the wait before an unreadable image is tried again no longer grows for the
+  whole session.** Every failure of any image doubled one shared wait, which went back
+  to half a minute only at a sign-in. After a few short network failures every later one
+  left its image out for 15 minutes. The wait is now each image's own: it doubles only
+  while that image fails again straight after being tried again, and an image that fails
+  for the first time, or again after it was drawn, waits half a minute, without waiting
+  for one that stays unreadable.
+- **Imagery: a label's default date over an image that cannot be read.** Over the
+  combined layer, the date now comes from the image drawn at the middle of the view, not
+  from one over it that could not be read and is waiting to be tried again.
+- **Imagery: two covering images with one outline.** A long edge of a covering outline
+  kept its whole width wherever another covering outline had the very same edge. That is
+  right for two tiles on either side of the edge they share, and wrong for two retakes
+  with one outline, both drawn: an older image with another outline, reaching within a
+  few metres of that edge, could start off with a strip of it showing nothing. Only a
+  covering outline on the other side of the edge counts now.
+- **Tests: the README's command for the QGIS-only tests** sets `PROJ_DATA`, without which
+  one of the tile tests failed outside a running QGIS.
+
 ## [0.5.0] - 2026-12-21
 
 ### Changed

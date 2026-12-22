@@ -800,6 +800,19 @@ def drifting_edges(
     return found
 
 
+def anticlockwise(ring: Ring) -> bool:
+    """Whether ``ring`` is walked anticlockwise, north up: what it encloses is then on the
+    left of each of its edges, and on the right of them when it is walked clockwise."""
+    if not ring:
+        return False
+    # Measured from the ring's first corner: degrees are large beside an image's extent.
+    x0, y0 = ring[0]
+    doubled = sum(
+        (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0) for (x1, y1), (x2, y2) in pairwise(ring)
+    )
+    return doubled > 0
+
+
 def _grow(box: Box, x: float, y: float) -> Box:
     return (box[0] - x, box[1] - y, box[2] + x, box[3] + y)
 
@@ -1176,7 +1189,9 @@ class MosaicIndex:
                 return TilePlan(records, index, hidden) if hidden else TilePlan(records)
         return TilePlan(records)
 
-    def at(self, lon: float, lat: float, asset: str) -> CaptureRecord | None:
+    def at(
+        self, lon: float, lat: float, asset: str, *, skip: Collection[str] = ()
+    ) -> CaptureRecord | None:
         """The shown capture drawn on top at a point, or ``None``.
 
         An image is at a point inside its footprint and outside the footprint's holes: a
@@ -1184,8 +1199,13 @@ class MosaicIndex:
         footprint that is only a box counts everywhere in the box. Its corners may be
         empty, with an older image showing through, but nothing says where: most of a box
         is pixels, so the box's image is the better guess for a label's date.
+
+        ``skip`` are shown images that cannot be drawn just now: what shows where one of
+        them would be is the image under it.
         """
         for record in reversed(self.covering((lon, lat, lon, lat), asset) or []):
+            if record.capture_id in skip:
+                continue
             if record.shape:
                 inside = any(_inside(polygon, lon, lat) for polygon in record.polygons)
             else:
