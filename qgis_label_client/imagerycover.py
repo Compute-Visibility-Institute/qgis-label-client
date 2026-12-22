@@ -32,7 +32,8 @@ other: both end at that one line of pixels, wherever it runs, and an image with 
 outline under them may reach past it. One outline may have an edge from both sides
 itself, where two of its parts meet: that edge is closed, for it and for any other cover.
 An outline stored with a ring that crosses itself has no side to go by: its long edges
-close nothing, and nothing closes them.
+close nothing for another cover, and no cover closes them. Only the image's own outline
+does, where it has the very same edge.
 
 HOW
 

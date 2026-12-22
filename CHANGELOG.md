@@ -22,7 +22,9 @@ most recent entries into `metadata.txt` at release time.
   goes by when its tile was asked for: one from before the retry says nothing about it,
   and one from after it counts however late it arrives. An image counts as having
   recovered once a tile has drawn it, unless another tile fails on it within five
-  minutes of the retry.
+  minutes of the retry. An image that was out of view after a retry, so that no tile
+  asked for it for 15 minutes, is not held to have stayed unreadable: if it fails when
+  it is next in view, it waits half a minute.
 - **Imagery: a server error on a single image's layer no longer resets the combined
   layer.** While such a layer could not open, the reconnect tried every half minute also
   put every unreadable image of the combined layer back to a half-minute wait and drew
@@ -32,10 +34,13 @@ most recent entries into `metadata.txt` at release time.
   not from one over it that the tile could not read, and still from an image that could
   not be read only in another tile or in the other rendering.
 - **Imagery: signing in again, or as somebody else, starts the combined layer afresh.**
-  After a new sign-in to the same account, images the last one was refused stayed left
-  out until something else changed the layer. After signing in to another account
-  without signing out first, the layer kept the previous account's catalog, refusals and
-  drawn tiles. Both are now forgotten at once, and the new account's catalog is read.
+  A new sign-in to the account already signed in reuses the stored credentials, so the
+  imagery stream took it for a renewal: images the last sign-in was refused stayed left
+  out, and unreadable ones kept their waits. The plugin now tells the stream when
+  somebody has signed in, and both are forgotten at once. After signing in to another
+  account without signing out first, the layer kept the previous account's catalog,
+  refusals and drawn tiles. Those are forgotten too, and the new account's catalog is
+  read: also when only the footprints are shown and nothing has been streamed yet.
 - **Imagery: two covering images with one outline.** A long edge of a covering outline
   kept its whole width wherever another covering outline had the very same edge. That is
   right for two tiles on either side of the edge they share, and wrong for two retakes

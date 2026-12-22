@@ -427,6 +427,11 @@ def _retry(combined) -> None:
     streaming._retry_failing()
 
 
+def _wait_ms(streaming, capture_id: str) -> int:
+    """How long a failing image waits to be tried again, by how often it has failed."""
+    return imagerystream._delay_ms(streaming._waits[capture_id].count)
+
+
 def _combined_layer(asset: str = "visual"):
     return SimpleNamespace(
         customProperty=lambda name, default=None: (
@@ -483,7 +488,7 @@ def test_an_image_that_stays_broken_is_retried_less_and_less_often(combined):
     _sign_in(streaming)
     first = imagerystream._RETRY_DELAY_MS
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == first
+    assert _wait_ms(streaming, COVER.capture_id) == first
     # A second report of the same image changes nothing and schedules nothing more.
     streaming._rebuild_scheduled = False
     due = streaming._retry_due
@@ -492,11 +497,11 @@ def test_an_image_that_stays_broken_is_retried_less_and_less_often(combined):
     # Tried again and failing again: twice the wait, each time, up to the longest.
     _retry(combined)
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == 2 * first
+    assert _wait_ms(streaming, COVER.capture_id) == 2 * first
     for _ in range(12):
         _retry(combined)
         streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == imagerystream._RETRY_DELAY_MAX_MS
+    assert _wait_ms(streaming, COVER.capture_id) == imagerystream._RETRY_DELAY_MAX_MS
 
 
 def test_an_image_that_fails_anew_waits_the_half_minute_again(combined):
@@ -508,13 +513,13 @@ def test_an_image_that_fails_anew_waits_the_half_minute_again(combined):
         streaming._on_undrawn(COVER.capture_id)
         _retry(combined)
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == 16 * first
+    assert _wait_ms(streaming, COVER.capture_id) == 16 * first
     # Tried again and drawn this time. When it fails long after, that is a new failure.
     _retry(combined)
     streaming._on_drawn(COVER.capture_id, combined.clock.now)
     combined.clock.now += imagerystream._STILL_BROKEN_S + 1
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == first
+    assert _wait_ms(streaming, COVER.capture_id) == first
 
 
 def test_an_image_drawn_in_one_tile_and_failing_in_another_has_stayed_broken(combined):
@@ -528,7 +533,7 @@ def test_an_image_drawn_in_one_tile_and_failing_in_another_has_stayed_broken(com
     # The tile that draws it is heard first, then the one that cannot.
     streaming._on_drawn(COVER.capture_id, combined.clock.now)
     streaming._on_undrawn(COVER.capture_id, combined.clock.now + 1)
-    assert streaming._retry_delay_ms(COVER.capture_id) == 2 * first
+    assert _wait_ms(streaming, COVER.capture_id) == 2 * first
 
 
 def test_a_failure_heard_of_late_still_counts_against_the_retry(combined):
@@ -544,13 +549,41 @@ def test_a_failure_heard_of_late_still_counts_against_the_retry(combined):
     asked = combined.clock.now + 1
     combined.clock.now += 2 * imagerystream._STILL_BROKEN_S
     streaming._on_undrawn(COVER.capture_id, asked)
-    assert streaming._retry_delay_ms(COVER.capture_id) == 2 * first
-    # An image no tile has drawn since it was tried again has stayed broken, however
-    # late the tile that fails is asked for.
+    assert _wait_ms(streaming, COVER.capture_id) == 2 * first
+    # An image no tile has drawn since it was tried again has stayed broken, though the
+    # tile that fails was asked for minutes later: it waited its turn behind the others.
     _retry(combined)
     combined.clock.now += 2 * imagerystream._STILL_BROKEN_S
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == 4 * first
+    assert _wait_ms(streaming, COVER.capture_id) == 4 * first
+    # And however late a tile asked for at the retry is heard of.
+    _retry(combined)
+    asked = combined.clock.now + 1
+    combined.clock.now += 2 * imagerystream._UNASKED_S
+    streaming._on_undrawn(COVER.capture_id, asked)
+    assert _wait_ms(streaming, COVER.capture_id) == 8 * first
+
+
+def test_an_image_out_of_view_since_it_was_tried_again_fails_anew(combined):
+    """No tile asked for it, so nothing says how the retry went: a failure hours later
+    must not wait a quarter of an hour for what the image did before."""
+    streaming = combined.streaming
+    _sign_in(streaming)
+    first = imagerystream._RETRY_DELAY_MS
+    for _ in range(6):
+        streaming._on_undrawn(COVER.capture_id)
+        _retry(combined)
+    streaming._on_undrawn(COVER.capture_id)
+    assert _wait_ms(streaming, COVER.capture_id) == imagerystream._RETRY_DELAY_MAX_MS
+    # Tried again with the view elsewhere. The first tile over it is asked for long after.
+    _retry(combined)
+    combined.clock.now += imagerystream._UNASKED_S + 1
+    streaming._on_undrawn(COVER.capture_id)
+    assert _wait_ms(streaming, COVER.capture_id) == first
+    # Still broken when it is tried again, with the view on it: the wait grows as before.
+    _retry(combined)
+    streaming._on_undrawn(COVER.capture_id)
+    assert _wait_ms(streaming, COVER.capture_id) == 2 * first
 
 
 def test_a_tile_asked_for_before_the_retry_says_nothing_of_how_it_went(combined):
@@ -568,7 +601,7 @@ def test_a_tile_asked_for_before_the_retry_says_nothing_of_how_it_went(combined)
     assert not streaming._tried[COVER.capture_id].drawn
     # A tile asked for since the retry does count.
     streaming._on_undrawn(COVER.capture_id, combined.clock.now)
-    assert streaming._retry_delay_ms(COVER.capture_id) == 2 * imagerystream._RETRY_DELAY_MS
+    assert _wait_ms(streaming, COVER.capture_id) == 2 * imagerystream._RETRY_DELAY_MS
 
 
 def test_an_image_still_being_read_keeps_its_count_through_another_images_retry(combined):
@@ -586,7 +619,7 @@ def test_an_image_still_being_read_keeps_its_count_through_another_images_retry(
     assert streaming._failing == frozenset()
     # The read gives up: tried again three times, and failing again each time.
     streaming._on_undrawn(COVER.capture_id, asked)
-    assert streaming._retry_delay_ms(COVER.capture_id) == 8 * first
+    assert _wait_ms(streaming, COVER.capture_id) == 8 * first
 
 
 def test_each_failing_image_waits_its_own_wait(combined, monkeypatch):
@@ -669,7 +702,7 @@ def test_a_reconnect_tries_every_failing_image_afresh(combined):
     assert streaming._failing == frozenset()
     # And the image starts afresh.
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == imagerystream._RETRY_DELAY_MS
+    assert _wait_ms(streaming, COVER.capture_id) == imagerystream._RETRY_DELAY_MS
 
 
 def test_a_reconnect_after_a_server_error_leaves_the_waits_of_failing_images_alone(
@@ -690,12 +723,12 @@ def test_a_reconnect_after_a_server_error_leaves_the_waits_of_failing_images_alo
     streaming.reconnect_layers(afresh=False)
     assert streaming._failing == {COVER.capture_id}
     assert streaming._retry_due == due and streaming._generation == generation
-    assert streaming._retry_delay_ms(COVER.capture_id) == 8 * imagerystream._RETRY_DELAY_MS
+    assert _wait_ms(streaming, COVER.capture_id) == 8 * imagerystream._RETRY_DELAY_MS
     # After a sign-in or a renewal every image is tried afresh, at once.
     streaming.reconnect_layers()
     assert streaming._failing == frozenset() and streaming._generation > generation
     streaming._on_undrawn(COVER.capture_id)
-    assert streaming._retry_delay_ms(COVER.capture_id) == imagerystream._RETRY_DELAY_MS
+    assert _wait_ms(streaming, COVER.capture_id) == imagerystream._RETRY_DELAY_MS
 
 
 def test_the_reconnect_a_server_error_schedules_is_not_one_afresh(combined, monkeypatch):
@@ -718,8 +751,9 @@ def test_the_reconnect_a_server_error_schedules_is_not_one_afresh(combined, monk
     assert asked == [{"afresh": False}]
 
 
-def _signed_in_as(combined, email: str, authcfg: str = "cfg") -> None:
-    """A sign-in as the plugin's settings hold it, told to the stream as every one is."""
+def _signed_in_as(combined, email: str, authcfg: str = "cfg", *, signed_in: bool = False) -> None:
+    """A sign-in as the plugin's settings hold it, told to the stream as every one is:
+    ``signed_in`` when somebody signed in, not when the sign-in was renewed."""
     streaming = combined.streaming
     streaming._service = SimpleNamespace(
         check_open=lambda: None, reset=lambda: None, retry=lambda: None
@@ -735,28 +769,41 @@ def _signed_in_as(combined, email: str, authcfg: str = "cfg") -> None:
         oauth_email=email,
         get=paths.get,
     )
-    streaming.update_identity()
+    streaming.update_identity(signed_in=signed_in)
 
 
 def test_a_new_sign_in_draws_what_the_last_one_was_refused(combined):
     streaming = combined.streaming
-    _signed_in_as(combined, "somebody@example.org", "one")
+    _signed_in_as(combined, "somebody@example.org", signed_in=True)
     streaming._on_problem(COVER.capture_id, "visual", 403, "refused")
     streaming._on_undrawn(COVERED.capture_id)
     streaming._rebuild_changed()
     assert COVER.capture_id in streaming._index.hidden
+    # A renewal is not a sign-in: what this one was refused stays refused.
     generation = streaming._generation
-    # Signed in again: every image is asked for afresh, and the stack is worked out
-    # without the refusal there and then.
-    _signed_in_as(combined, "somebody@example.org", "two")
+    _signed_in_as(combined, "somebody@example.org")
+    assert streaming._refused == {COVER.capture_id}
+    assert streaming._failing == {COVERED.capture_id}
+    assert streaming._generation == generation
+    # Signed in again, to the same account. The stored credentials are reused, so nothing
+    # but the plugin's word tells it from a renewal. Every image is asked for afresh, and
+    # the stack is worked out without the refusal there and then.
+    _signed_in_as(combined, "somebody@example.org", signed_in=True)
     assert streaming._refused == set() and streaming._failing == frozenset()
     assert COVER.capture_id not in streaming._index.hidden
     assert streaming._covered == {COVERED.capture_id}
     assert streaming._generation > generation
     # A sign-in that changes nothing of this draws nothing again.
     generation = streaming._generation
-    _signed_in_as(combined, "somebody@example.org", "three")
+    _signed_in_as(combined, "somebody@example.org", signed_in=True)
     assert streaming._generation == generation
+    # A credential stored anew is a new sign-in too, whoever says so.
+    streaming._on_problem(COVER.capture_id, "visual", 403, "refused")
+    streaming._rebuild_changed()
+    assert COVER.capture_id in streaming._index.hidden
+    _signed_in_as(combined, "somebody@example.org", "another")
+    assert streaming._refused == set()
+    assert COVER.capture_id not in streaming._index.hidden
 
 
 def test_another_account_starts_from_nothing_the_last_one_was_shown(combined, monkeypatch):
@@ -793,6 +840,38 @@ def test_another_account_starts_from_nothing_the_last_one_was_shown(combined, mo
     for call in timers:
         call()
     assert loaded == [1]
+
+
+def test_another_account_reads_its_catalog_with_only_the_footprints_shown(combined, monkeypatch):
+    """Nothing has been streamed, so there is no proxy and no layer to reconnect: the
+    footprints on the map are the previous account's all the same."""
+    streaming = combined.streaming
+    streaming._proxy = None
+    _signed_in_as(combined, "somebody@example.org")
+    timers: list = []
+    monkeypatch.setattr(
+        imagerystream,
+        "QTimer",
+        SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
+    )
+    footprints = SimpleNamespace(fields=lambda: SimpleNamespace(indexOf=lambda _name: -1))
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: footprints)
+    loaded: list[int] = []
+    streaming._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
+    _signed_in_as(combined, "another@example.org", signed_in=True)
+    assert streaming._records is None
+    for call in timers:
+        call()
+    assert loaded == [1]
+    # With a combined layer as well, the reconnect is what reads it: once, not twice.
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: [object()])
+    reconnected: list[int] = []
+    streaming.reconnect_layers = lambda **_kwargs: reconnected.append(1)
+    timers.clear()
+    _signed_in_as(combined, "somebody@example.org", signed_in=True)
+    for call in timers:
+        call()
+    assert (loaded, reconnected) == ([1], [1])
 
 
 def test_a_label_takes_its_date_from_the_image_drawn_not_one_that_cannot_be(combined):

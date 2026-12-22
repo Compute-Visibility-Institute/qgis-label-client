@@ -471,8 +471,10 @@ into QGIS as ordinary raster layers, without downloading whole files.
     waits half a minute again, an image new to failing does not wait for one that stays
     unreadable, and that one is not tried sooner for it. An image counts as still
     unreadable until a tile has drawn it again, and for five minutes after a retry if
-    another tile still fails on it then. Turning off the image that covered another
-    brings that one back;
+    another tile still fails on it then. One that was out of view after a retry, so
+    that no tile asked for it for 15 minutes, starts at half a minute again if it fails
+    when it is next in view. Turning off the image that covered another brings that one
+    back;
   - each covering outline reaches 0.25 m beyond itself, for rounding: an image's edge
     may stand that far outside the outline over it, and a seam between two outlines over
     it is closed up to 0.5 m;

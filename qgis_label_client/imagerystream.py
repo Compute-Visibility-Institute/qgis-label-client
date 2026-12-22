@@ -198,10 +198,17 @@ _RETRY_TOGETHER_S = 10.0
 
 #: An image that a tile has drawn since it was tried again, and that fails in a tile asked
 #: for later than this after that retry, fails anew. Sooner, it has stayed broken: drawn
-#: in one tile and failing in another. An image no tile has drawn since has stayed broken
-#: however late its failure is heard of: a read that hangs takes minutes to give up, and
-#: other tiles wait their turn behind it.
+#: in one tile and failing in another.
 _STILL_BROKEN_S = 300
+
+#: An image no tile has drawn since it was tried again has stayed broken, however late
+#: its failure is heard of: a read that hangs takes minutes to give up, and other tiles
+#: wait their turn behind it. Unless the tile that fails was asked for later than this
+#: after the retry. No tile asked for the image in all that time, out of view as it was,
+#: so nothing says how the retry went: the failure is a new one, and waits the half
+#: minute. Far longer than a read takes to give up (three tries of a minute each): a
+#: tile that tells how the retry itself went is always asked for sooner.
+_UNASKED_S = 15 * 60
 
 
 def _delay_ms(count: int) -> int:
@@ -771,8 +778,13 @@ class ImageryStreaming:
 
     # --- identity --------------------------------------------------------------------------
 
-    def update_identity(self) -> None:
-        """Re-read who is signed in. Main thread; called whenever the sign-in changes."""
+    def update_identity(self, *, signed_in: bool = False) -> None:
+        """Re-read who is signed in. Main thread; called whenever the sign-in changes.
+
+        ``signed_in`` when somebody has just signed in, as against a sign-in renewed by
+        itself. A sign-in reuses the stored credentials, so one to the account already
+        signed in changes nothing that is read here: untold, it would pass for a renewal.
+        """
         settings = self.plugin.settings
         authcfg = settings.authcfg_for("")
         base_url = settings.api_base_url
@@ -796,13 +808,16 @@ class ImageryStreaming:
         switched = (
             previous is not None and identity is not None and previous.owner != identity.owner
         )
+        # A new sign-in: to another account or backend, or to the same one over again.
+        anew = before != after or signed_in
         if service is not None:
             if before != after:
                 # Grants belong to one account on one backend. A different one asks again.
                 # First, so nothing downloads with the old grants into the new cache.
                 service.reset()
             elif identity is not None:
-                # A renewal: failures held while the token was stale may be tried again.
+                # A renewal, or the same account signed in to again: its grants stand, and
+                # what failed or was refused under the last token may be tried again.
                 service.retry()
         if identity is not None and (proxy is not None or switched):
             # Another account's cached pixels are deleted, never shown.
@@ -825,7 +840,12 @@ class ImageryStreaming:
                 # The combined layer draws nothing until this account's catalog is read.
                 QTimer.singleShot(0, self._load_catalog)
             return
-        if before != after:
+        if switched and footprints_layer() is not None and not mosaic_layers():
+            # Nothing has been streamed yet, and with no combined layer the reconnect
+            # below reads no catalog: the footprints on the map are still the previous
+            # account's, and Images in view would stay empty beside them.
+            QTimer.singleShot(0, self._load_catalog)
+        if anew:
             # Refusals belonged to the previous sign-in; this one is asked afresh.
             stale = bool(self._refused) or bool(self._failing)
             self._refused.clear()
@@ -835,7 +855,7 @@ class ImageryStreaming:
                 # any more, and so would leave the stack as it was.
                 self._rebuild_index()
                 self._bump_mosaic()
-        wants_reconnect = before != after or self._needs_reconnect or bool(self._styles)
+        wants_reconnect = anew or self._needs_reconnect or bool(self._styles)
         if (
             identity is not None
             and wants_reconnect
@@ -1009,9 +1029,10 @@ class ImageryStreaming:
         ``started`` is when the tile was asked for (monotonic seconds; now, when not
         given), and what the report is judged by, however long the tile then took. A
         tile asked for before an image was tried again says nothing of how that went. One
-        asked for after it says the image failed again, and its wait doubles: unless a
-        tile has drawn the image since and this one came more than
-        :data:`_STILL_BROKEN_S` after the retry, which is a new failure.
+        asked for after it says the image failed again, and its wait doubles. Unless it
+        was asked for long after the retry, which is a new failure: more than
+        :data:`_STILL_BROKEN_S` after it when a tile has drawn the image since, more than
+        :data:`_UNASKED_S` when none has, the image having been out of view.
         """
         if self.closed or self._current() is None or self._needs_reconnect:
             return
@@ -1029,7 +1050,9 @@ class ImageryStreaming:
             if trial is not None:
                 if started < trial.at:
                     continue
-                if not trial.drawn or started - trial.at <= _STILL_BROKEN_S:
+                # Stayed broken, when the tile was asked for soon enough after the retry
+                # to tell of it; else broken anew.
+                if started - trial.at <= (_STILL_BROKEN_S if trial.drawn else _UNASKED_S):
                     count = trial.count + 1
                 del tried[capture_id]
             self._waits[capture_id] = _Wait(count, now + _delay_ms(count) / 1000.0)
@@ -1052,12 +1075,6 @@ class ImageryStreaming:
                 tried[capture_id] = replace(trial, drawn=True)
         if tried != self._tried:
             self._tried = tried
-
-    def _retry_delay_ms(self, capture_id: str) -> int:
-        """How long a failing image waits to be tried again: twice as long for each time
-        running it was tried again and failed again, up to the longest wait."""
-        wait = self._waits.get(capture_id)
-        return _delay_ms(wait.count if wait is not None else 0)
 
     def _schedule_retry(self, now: float) -> None:
         """Set the retry timer for the failing image whose wait ends first, unless it is
