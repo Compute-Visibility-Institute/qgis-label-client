@@ -152,3 +152,22 @@ def test_the_sources_that_could_not_be_drawn_are_named():
     failed.clear()
     assert imagerymosaic.render([missing], bounds, failed=failed) is None
     assert failed == [0]
+
+
+def test_the_sources_that_were_read_are_named_too():
+    under, over = _solid("under", RED), _solid("over", BLUE)
+    missing = "/vsimem/cover-test-missing.tif"
+    bounds = rules.tile_bounds_3857(*TILE)
+    drawn: list[int] = []
+    # The image hidden in the tile is never opened, so it is not said to have been read.
+    assert imagerymosaic.render([under, over], bounds, cover=1, hidden={0}, drawn=drawn)
+    assert drawn == [1]
+    # The image hiding it does not open: the tile is drawn again from every source, and
+    # each is named once.
+    drawn.clear()
+    failed: list[int] = []
+    imagerymosaic.render([under, missing], bounds, cover=1, hidden={0}, failed=failed, drawn=drawn)
+    assert (drawn, failed) == ([0], [1])
+    drawn.clear()
+    imagerymosaic.render([under, over], bounds, drawn=drawn)
+    assert drawn == [0, 1]

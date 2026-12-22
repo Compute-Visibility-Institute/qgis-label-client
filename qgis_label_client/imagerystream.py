@@ -46,7 +46,7 @@ import zipfile
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -184,17 +184,30 @@ _MARKER_SCALE = 250_000
 _RECONNECT_DELAY_MS = 30_000
 
 #: Wait before the combined layer tries again an image it could not draw, and the longest
-#: that wait grows to: doubled each time the same image fails again, so an image that
-#: stays broken is not retried, and the layer not redrawn, every half minute for as long
-#: as QGIS is open. The wait is each image's own: one that fails for the first time, or
-#: for the first time since it was last drawn, waits the half minute.
+#: that wait grows to: doubled each time the image is tried again and fails again, so an
+#: image that stays broken is not retried, and the layer not redrawn, every half minute
+#: for as long as QGIS is open. The wait is each image's own, and so is the moment it is
+#: tried again: one that fails for the first time, or anew after it was drawn, waits the
+#: half minute, whatever other images are waiting for.
 _RETRY_DELAY_MS = 30_000
 _RETRY_DELAY_MAX_MS = 15 * 60_000
 
-#: An image that fails again within this long of being tried again has stayed broken. The
-#: tiles in view are drawn again at once and a read that hangs gives up within minutes,
-#: so a failure later than this is a new one: the image was out of view, or had recovered.
+#: Images whose waits end within this long of a retry are tried at it: images that failed
+#: together are tried together, and the layer is drawn again once, not once for each.
+_RETRY_TOGETHER_S = 10.0
+
+#: An image that a tile has drawn since it was tried again, and that fails in a tile asked
+#: for later than this after that retry, fails anew. Sooner, it has stayed broken: drawn
+#: in one tile and failing in another. An image no tile has drawn since has stayed broken
+#: however late its failure is heard of: a read that hangs takes minutes to give up, and
+#: other tiles wait their turn behind it.
 _STILL_BROKEN_S = 300
+
+
+def _delay_ms(count: int) -> int:
+    """The wait of an image tried again and failing again ``count`` times running."""
+    return min(_RETRY_DELAY_MS * 2 ** min(count, 16), _RETRY_DELAY_MAX_MS)
+
 
 #: How often the catalog is read from the top when an image is added while it is read.
 CATALOG_READS = 2
@@ -359,24 +372,34 @@ class _Relay(QObject):
     """Carries a proxy-thread problem to the main thread (queued, by thread affinity)."""
 
     problem = pyqtSignal(str, str, int, str)
-    #: Capture ids, comma separated, of images a tile of the combined layer could not draw.
-    undrawn = pyqtSignal(str)
+    #: Capture ids, comma separated, of images a tile of the combined layer could not
+    #: draw, and when that tile was asked for (monotonic seconds).
+    undrawn = pyqtSignal(str, float)
+    #: The same for images that had been tried again and that a tile has now drawn.
+    drawn = pyqtSignal(str, float)
 
-    def __init__(self, callback, undrawn=None) -> None:
+    def __init__(self, callback, undrawn=None, drawn=None) -> None:
         super().__init__()
         self._callback = callback
         self._undrawn = undrawn
+        self._drawn = drawn
         self.problem.connect(self._deliver)
         self.undrawn.connect(self._deliver_undrawn)
+        self.drawn.connect(self._deliver_drawn)
 
     @pyqtSlot(str, str, int, str)
     def _deliver(self, capture_id: str, asset: str, status: int, message: str) -> None:
         self._callback(capture_id, asset, status, message)
 
-    @pyqtSlot(str)
-    def _deliver_undrawn(self, capture_ids: str) -> None:
+    @pyqtSlot(str, float)
+    def _deliver_undrawn(self, capture_ids: str, started: float) -> None:
         if self._undrawn is not None:
-            self._undrawn(capture_ids)
+            self._undrawn(capture_ids, started)
+
+    @pyqtSlot(str, float)
+    def _deliver_drawn(self, capture_ids: str, started: float) -> None:
+        if self._drawn is not None:
+            self._drawn(capture_ids, started)
 
 
 @dataclass(frozen=True)
@@ -396,6 +419,28 @@ class _Identity:
         """Who the chunk cache belongs to: one account on one backend, hashed."""
         text = f"{self.base_url}\n{self.account}"
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class _Wait:
+    """A failing image's wait to be tried again."""
+
+    #: How many times running it was tried again and failed again: what the wait grows with.
+    count: int
+    #: When it is tried again (monotonic seconds).
+    due: float
+
+
+@dataclass(frozen=True)
+class _Trial:
+    """An image that was tried again and has not been heard to fail since."""
+
+    #: When it was tried again (monotonic seconds).
+    at: float
+    #: The count it had (:class:`_Wait`), kept in case it fails again.
+    count: int
+    #: Whether a tile asked for since then has drawn it.
+    drawn: bool = False
 
 
 def _flag(layer, name: str) -> bool:
@@ -535,6 +580,9 @@ def _repoint(layer, source: str, style: QDomDocument | None) -> bool:
 class ImageryStreaming:
     """Owns the proxy, the cache and the imagery layers for one plugin load."""
 
+    #: The clock the combined layer's retries go by (monotonic seconds).
+    _clock = staticmethod(time.monotonic)
+
     def __init__(self, plugin) -> None:
         self.plugin = plugin
         self._lock = threading.Lock()
@@ -564,12 +612,15 @@ class ImageryStreaming:
         #: Images a tile could not draw, for a reason that may pass: they hide nothing
         #: until they are tried again. Swapped whole; the proxy's threads read it.
         self._failing: frozenset[str] = frozenset()
-        #: How many times running each failing image was tried again and failed again:
-        #: what its wait grows with.
-        self._retries: dict[str, int] = {}
-        #: The images the last retry tried again, and when (monotonic seconds).
-        self._retried: frozenset[str] = frozenset()
-        self._retried_at = 0.0
+        #: Each failing image's own wait: how often it has failed running, and when it
+        #: is tried again.
+        self._waits: dict[str, _Wait] = {}
+        #: The images tried again and not heard to fail since. Swapped whole; the proxy's
+        #: threads read it.
+        self._tried: dict[str, _Trial] = {}
+        #: A tile asked for before this (monotonic seconds) says nothing of what fails
+        #: now: every image was tried afresh then.
+        self._afresh_at = 0.0
         #: When the pending retry is due (monotonic seconds), or ``None`` with none
         #: pending; and which timer is the one to act, so that a retry brought forward
         #: leaves the later timer it replaces with nothing to do.
@@ -592,6 +643,8 @@ class ImageryStreaming:
         self._index = rules.MosaicIndex()
         self._generation = 1
         self._tiles = rules.TileMemory()
+        #: What each tile drawn since the layer last changed could not draw.
+        self._undrawn_at = rules.TileUndrawn()
         # "Images in view": the timer that waits for the view to settle, the footprints
         # layer's feature ids by capture id, and a guard against selections echoing back.
         self._view_timer: QTimer | None = None
@@ -603,7 +656,7 @@ class ImageryStreaming:
     # --- lifecycle ---------------------------------------------------------------------
 
     def install(self) -> None:
-        self._relay = _Relay(self._on_problem, self._on_undrawn)
+        self._relay = _Relay(self._on_problem, self._on_undrawn, self._on_drawn)
         teardown = self.plugin.teardown
         reader = QgsPathResolver.setPathPreprocessor(self._read_source)
         teardown.add(
@@ -755,18 +808,33 @@ class ImageryStreaming:
             # Another account's cached pixels are deleted, never shown.
             self._cache().bind_owner(identity.owner)
         self._prune_styles()
+        if switched:
+            # The combined layer was worked out for the previous account: the catalog it
+            # may see, what it was refused, what failed for it, the tiles drawn for it.
+            self._forget_account()
         if switched and proxy is not None:
             # GDAL still holds the previous account's decoded tiles. Reopening the layers
             # closes those datasets, and confirms the new account's access first.
             _forget_gdal(proxy.prefix)
+            # New tile URLs, so QGIS drops the combined layer's tiles it holds in memory.
+            self._bump_mosaic()
             QTimer.singleShot(
                 0, lambda: self._reopen([layer.id() for layer, _ in streamed_layers()])
             )
+            if footprints_layer() is not None or mosaic_layers():
+                # The combined layer draws nothing until this account's catalog is read.
+                QTimer.singleShot(0, self._load_catalog)
             return
         if before != after:
             # Refusals belonged to the previous sign-in; this one is asked afresh.
+            stale = bool(self._refused) or bool(self._failing)
             self._refused.clear()
             self._forget_failing()
+            if stale:
+                # Worked out without them here: the reconnect below finds nothing failing
+                # any more, and so would leave the stack as it was.
+                self._rebuild_index()
+                self._bump_mosaic()
         wants_reconnect = before != after or self._needs_reconnect or bool(self._styles)
         if (
             identity is not None
@@ -919,12 +987,17 @@ class ImageryStreaming:
         if self._index != before:
             self._bump_mosaic()
 
-    def _undrawn_from_thread(self, capture_ids: Iterable[str]) -> None:
+    def _undrawn_from_thread(self, capture_ids: Iterable[str], started: float) -> None:
         relay = self._relay
         if relay is not None:
-            relay.undrawn.emit(",".join(capture_ids))
+            relay.undrawn.emit(",".join(capture_ids), started)
 
-    def _on_undrawn(self, capture_ids: str) -> None:
+    def _drawn_from_thread(self, capture_ids: Iterable[str], started: float) -> None:
+        relay = self._relay
+        if relay is not None:
+            relay.drawn.emit(",".join(capture_ids), started)
+
+    def _on_undrawn(self, capture_ids: str, started: float | None = None) -> None:
         """A tile of the combined layer could not draw these images. Main thread.
 
         Storage or the API failed, a read timed out, GDAL could not make sense of the
@@ -932,67 +1005,109 @@ class ImageryStreaming:
         it are drawn until it is tried again. A refusal is not this: it has its own list,
         and lasts as long as the sign-in. Nor is a sign-in that ran out, which fails
         every image at once and ends with a reconnect.
+
+        ``started`` is when the tile was asked for (monotonic seconds; now, when not
+        given), and what the report is judged by, however long the tile then took. A
+        tile asked for before an image was tried again says nothing of how that went. One
+        asked for after it says the image failed again, and its wait doubles: unless a
+        tile has drawn the image since and this one came more than
+        :data:`_STILL_BROKEN_S` after the retry, which is a new failure.
         """
         if self.closed or self._current() is None or self._needs_reconnect:
             return
-        new = {capture_id for capture_id in capture_ids.split(",") if capture_id}
-        new -= self._failing
-        new -= self._refused
-        if not new:
+        now = self._clock()
+        started = now if started is None else started
+        if started < self._afresh_at:
+            # Asked for before a sign-in or a reconnect tried every image afresh.
             return
-        # Failing again straight after being tried again: it waits twice as long as it
-        # did. Any other failure is a new one, and waits the half minute.
-        stayed_broken = (
-            self._retried if time.monotonic() - self._retried_at <= _STILL_BROKEN_S else frozenset()
-        )
-        for capture_id in new:
-            again = capture_id in stayed_broken
-            self._retries[capture_id] = self._retries.get(capture_id, 0) + 1 if again else 0
-        self._failing = self._failing | new
+        tried = dict(self._tried)
+        for capture_id in capture_ids.split(","):
+            if not capture_id or capture_id in self._waits or capture_id in self._refused:
+                continue
+            count = 0
+            trial = tried.get(capture_id)
+            if trial is not None:
+                if started < trial.at:
+                    continue
+                if not trial.drawn or started - trial.at <= _STILL_BROKEN_S:
+                    count = trial.count + 1
+                del tried[capture_id]
+            self._waits[capture_id] = _Wait(count, now + _delay_ms(count) / 1000.0)
+        if len(self._waits) == len(self._failing):
+            return
+        self._tried = tried
+        self._failing = frozenset(self._waits)
         self._schedule_rebuild()
-        self._schedule_retry(min(self._retry_delay_ms(capture_id) for capture_id in new))
+        self._schedule_retry(now)
+
+    def _on_drawn(self, capture_ids: str, started: float) -> None:
+        """A tile asked for at ``started`` drew these images, which had been tried again:
+        they have been read since. Main thread."""
+        if self.closed:
+            return
+        tried = dict(self._tried)
+        for capture_id in capture_ids.split(","):
+            trial = tried.get(capture_id)
+            if trial is not None and not trial.drawn and started >= trial.at:
+                tried[capture_id] = replace(trial, drawn=True)
+        if tried != self._tried:
+            self._tried = tried
 
     def _retry_delay_ms(self, capture_id: str) -> int:
         """How long a failing image waits to be tried again: twice as long for each time
         running it was tried again and failed again, up to the longest wait."""
-        doublings = min(self._retries.get(capture_id, 0), 16)
-        return min(_RETRY_DELAY_MS * 2**doublings, _RETRY_DELAY_MAX_MS)
+        wait = self._waits.get(capture_id)
+        return _delay_ms(wait.count if wait is not None else 0)
 
-    def _schedule_retry(self, delay_ms: int) -> None:
-        """Try the images that could not be drawn again in ``delay_ms``, unless a retry
-        is due sooner. Every failing image is tried at one retry: an image new to failing
-        brings forward the retry an image that stays broken is waiting for."""
-        due = time.monotonic() + delay_ms / 1000.0
+    def _schedule_retry(self, now: float) -> None:
+        """Set the retry timer for the failing image whose wait ends first, unless it is
+        set for then or sooner. So an image new to failing does not wait for one that
+        stays broken, and that one's wait is not cut short for it either."""
+        if not self._waits:
+            return
+        due = min(wait.due for wait in self._waits.values())
         if self._retry_due is not None and self._retry_due <= due:
             return
         self._retry_due = due
         self._retry_turn += 1
         turn = self._retry_turn
+        delay_ms = max(0, round((due - now) * 1000))
         QTimer.singleShot(delay_ms, lambda: self._retry_failing(turn))
 
     def _retry_failing(self, turn: int | None = None) -> None:
+        """Try again the failing images whose wait is over, and those it is nearly over
+        for (:data:`_RETRY_TOGETHER_S`). The others stay as they are until their own."""
         if turn is not None and turn != self._retry_turn:
             # Brought forward, or called off, since this timer was started.
             return
         self._retry_due = None
         if self.closed or not self._failing or self._current() is None:
             return
+        now = self._clock()
+        due = {
+            capture_id
+            for capture_id, wait in self._waits.items()
+            if wait.due <= now + _RETRY_TOGETHER_S
+        }
+        if not due:
+            self._schedule_retry(now)
+            return
         proxy = self._proxy
         if proxy is not None:
             # GDAL remembers a failed open as "file not found"; without this it never retries.
             _forget_gdal(proxy.prefix)
-        # An image tried now that fails again has stayed broken; one that was not failing
-        # this time has been drawn since, or gone out of view, and starts afresh.
-        self._retried, self._retried_at = self._failing, time.monotonic()
-        self._retries = {
-            capture_id: count
-            for capture_id, count in self._retries.items()
-            if capture_id in self._failing
-        }
-        self._failing = frozenset()
+        # Timed once GDAL has forgotten: a tile asked for from here on reads these images
+        # anew, and what it says of them is how this retry went.
+        tried_at = self._clock()
+        tried = dict(self._tried)
+        for capture_id in due:
+            tried[capture_id] = _Trial(tried_at, self._waits.pop(capture_id).count)
+        self._tried = tried
+        self._failing = frozenset(self._waits)
         self._rebuild_index()
         # Always: the tiles drawn without those images are tried with them again.
         self._bump_mosaic()
+        self._schedule_retry(now)
 
     def _forget_failing(self) -> frozenset[str]:
         """Count no image as failing, or as having failed before: each is tried afresh.
@@ -1000,12 +1115,26 @@ class ImageryStreaming:
         After a sign-in, a sign-out or a reconnect. Returns the images that were failing.
         """
         failing, self._failing = self._failing, frozenset()
-        self._retries.clear()
-        self._retried = frozenset()
+        self._waits.clear()
+        self._tried = {}
+        # What a tile asked for before now could not draw is not held against the image.
+        self._afresh_at = self._clock()
         # A retry still pending has nothing left to try.
         self._retry_due = None
         self._retry_turn += 1
         return failing
+
+    def _forget_account(self) -> None:
+        """Forget what the combined layer was worked out from for one account: the tiles
+        drawn for it, the catalog it may see, what it was refused and what failed for it.
+        The caller gives the layer new tile URLs."""
+        self._tiles.clear()
+        self._undrawn_at.clear()
+        # The catalog is per account too: what one may see is not what another may.
+        self._records = None
+        self._refused.clear()
+        self._forget_failing()
+        self._rebuild_index()
 
     def _schedule_reconnect(self) -> None:
         """Retry layers that failed to open on a server error, once, a little later."""
@@ -1017,7 +1146,8 @@ class ImageryStreaming:
 
         def run() -> None:
             self._reconnect_scheduled = False
-            self.reconnect_layers()
+            # Not afresh: the combined layer's failing images keep their own waits.
+            self.reconnect_layers(afresh=False)
 
         QTimer.singleShot(_RECONNECT_DELAY_MS, run)
 
@@ -1197,8 +1327,14 @@ class ImageryStreaming:
             busy=False,
         )
 
-    def reconnect_layers(self) -> None:
-        """After a sign-in, renewal or server error: reopen the layers that need it."""
+    def reconnect_layers(self, *, afresh: bool = True) -> None:
+        """After a sign-in, renewal or server error: reopen the layers that need it.
+
+        ``afresh`` after a sign-in or a renewal: the combined layer then tries every image
+        it could not draw again at once. Not after a server error, which comes back every
+        half minute for as long as a single image's layer cannot open: the combined
+        layer's failing images keep their own waits then, and it is not drawn again.
+        """
         if self.closed or self._current() is None:
             return
         self._prune_styles()
@@ -1212,10 +1348,10 @@ class ImageryStreaming:
         _forget_gdal(proxy.prefix)
         if combined:
             # The images that could not be drawn are tried again, and hide again.
-            failing = self._forget_failing()
+            failing = self._forget_failing() if afresh else frozenset()
             if self._records is None:
                 self._load_catalog()  # repaints the combined layer once loaded
-            else:
+            elif afresh:
                 if failing:
                     self._rebuild_index()
                 self._bump_mosaic()
@@ -1245,12 +1381,7 @@ class ImageryStreaming:
         if service is not None:
             service.reset()
         self._cache().clear()
-        self._tiles.clear()
-        # The catalog is per account too: what one may see is not what another may.
-        self._records = None
-        self._refused.clear()
-        self._forget_failing()
-        self._rebuild_index()
+        self._forget_account()
         if proxy is not None:
             _forget_gdal(proxy.prefix)
             # New tile URLs, so QGIS drops the tiles it holds in memory; with nobody
@@ -1766,6 +1897,7 @@ class ImageryStreaming:
         """What the combined layer shows changed: drop its tiles and draw it again."""
         self._generation += 1
         self._tiles.clear()
+        self._undrawn_at.clear()
         self._refresh_mosaic_layers()
 
     def _rebuild_index(self, asked: Iterable[str] = (), *, footprints: bool = True) -> None:
@@ -1834,6 +1966,8 @@ class ImageryStreaming:
 
     def _render_tile(self, tile: TileRef) -> bytes:
         """One tile of the combined layer. Proxy thread."""
+        # When it was asked for: what it reports is judged by this, however long it takes.
+        started = self._clock()
         service, proxy = self._service, self._proxy
         if service is None or proxy is None:
             raise ClosedError("Imagery streaming has stopped.")
@@ -1842,29 +1976,44 @@ class ImageryStreaming:
             return imagerymosaic.empty_tile()
         cached = self._tiles.get(tile)
         if cached is not None:
+            self._undrawn_at.touch(tile)
             return cached
         index, generation = self._index, self._generation
         plan = index.tile(rules.tile_bounds_wgs84(tile.z, tile.x, tile.y), tile.asset)
         body = None
+        undrawn: list[str] = []
         if plan.records:
             sources = [
                 rules.layer_source(proxy.port, proxy.token, AssetRef(record.capture_id, tile.asset))
                 for record in plan.records
             ]
             failed: list[int] = []
+            read: list[int] = []
             body = imagerymosaic.render(
                 sources,
                 rules.tile_bounds_3857(tile.z, tile.x, tile.y),
                 cover=plan.cover,
                 hidden=plan.hidden,
                 failed=failed,
+                drawn=read,
             )
             undrawn = [plan.records[position].capture_id for position in failed]
             if any(capture_id not in self._failing for capture_id in undrawn):
-                self._undrawn_from_thread(undrawn)
+                self._undrawn_from_thread(undrawn, started)
+            # An image tried again and drawn here has been read since: said too, once, so
+            # that a failure of it long after counts as a new one.
+            tried = self._tried
+            again = [
+                capture_id
+                for capture_id in (plan.records[position].capture_id for position in read)
+                if capture_id in tried and not tried[capture_id].drawn
+            ]
+            if again:
+                self._drawn_from_thread(again, started)
         body = body or imagerymosaic.empty_tile()
         if tile.generation == generation:
             self._tiles.put(tile, body)
+            self._undrawn_at.put(tile, undrawn)
         return body
 
     # --- turning images off and on ------------------------------------------------------------
@@ -2199,8 +2348,13 @@ class ImageryStreaming:
         centre = self._view_centre() if asset else None
         if centre is None:
             return None
-        # Not an image that cannot be drawn just now: the one under it is what shows.
-        record = self._index.at(centre[0], centre[1], asset, skip=self._failing)
+        # Not an image the tile there could not draw: the one under it is what shows.
+        # An image that failed in another tile, or in the other rendering, is still the
+        # one on top where it was drawn. With no tile known there, not one that is
+        # waiting to be tried again.
+        undrawn = self._undrawn_at.at(centre[0], centre[1], asset, self._generation)
+        skip = self._failing if undrawn is None else undrawn
+        record = self._index.at(centre[0], centre[1], asset, skip=skip)
         if record is None:
             return None
         return CaptureRef(

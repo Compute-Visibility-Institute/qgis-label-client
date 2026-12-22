@@ -240,6 +240,45 @@ def test_two_covers_on_the_same_side_of_an_edge_do_not_close_it_for_each_other()
     assert covered(_inside_wide(5.0), newer, older)
 
 
+def test_two_parts_of_one_outline_leave_nothing_open_along_the_edge_they_share():
+    """One delivery stored as one outline of two tiles has that edge from both sides."""
+    middle = 41.025
+    south = rectangle((WIDE[0], WIDE[1], WIDE[2], middle))
+    north = rectangle((WIDE[0], middle, WIDE[2], WIDE[3]))
+    both = capture(2, NEW, geometry={"type": "MultiPolygon", "coordinates": [[south], [north]]})
+    across = capture(
+        1, OLD, (112.05, middle - 100 * METRE, 112.05 + 1_000 * EAST_METRE, middle + 100 * METRE)
+    )
+    assert covered(across, both)
+    # A retake of one of the tiles, drawn as well, opens nothing along it either: the
+    # outline's other tile is on the other side of the edge from the retake.
+    retake = capture(3, MID, (WIDE[0], middle, WIDE[2], WIDE[3]))
+    assert covered(across, both, retake)
+    assert covered(across, retake, both)
+
+
+def test_an_outline_stored_crossing_itself_closes_no_edge_for_another():
+    """Which way round a bow-tie is walked gives no side for its edges: one lobe is
+    walked each way."""
+    west, south, east = WIDE[0], WIDE[1], WIDE[2]
+    # Its south edge is WIDE's, with the image north of it; the larger lobe, further
+    # north, is walked the other way round.
+    bowtie = [
+        [west, south],
+        [east, south],
+        [west - 0.05, 41.2],
+        [east + 0.05, 41.2],
+        [west, south],
+    ]
+    crossed = capture(2, NEW, geometry={"type": "Polygon", "coordinates": [bowtie]})
+    retake = capture(3, MID, WIDE)
+    # Both end at that one line of pixels: a metre inside the stored edge is not sure.
+    assert not covered(_inside_wide(1.0), retake)
+    assert not covered(_inside_wide(1.0), crossed, retake)
+    assert not covered(_inside_wide(1.0), retake, crossed)
+    assert covered(_inside_wide(5.0), crossed, retake)
+
+
 def test_an_outline_that_fills_a_hole_closes_the_edge_they_share():
     """The hole's edge has the two images on either side of it, as two tiles' has."""
     hole = (112.01, 41.01, 112.01 + 15_000 * EAST_METRE, 41.04)

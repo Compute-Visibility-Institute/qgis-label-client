@@ -90,6 +90,7 @@ def render(
     cover: int | None = None,
     hidden: Collection[int] = (),
     failed: list[int] | None = None,
+    drawn: list[int] | None = None,
 ) -> bytes | None:
     """The tile at ``bounds`` (EPSG:3857) drawn from ``sources``, bottom first.
 
@@ -103,21 +104,26 @@ def render(
     -- refused, gone, not signed in -- is skipped: one missing image must not blank its
     neighbours, and the access problem itself is reported by the stream that refused it.
     ``failed``, when given, is filled with the indices of the sources that could not be
-    drawn, so the caller can stop counting on them to hide anything.
+    drawn, so the caller can stop counting on them to hide anything; ``drawn``, when
+    given, with those that were opened and read without a failure.
     """
     gdal, _osr = _gdal()
     gdal.PushErrorHandler("CPLQuietErrorHandler")
     try:
         undrawn: list[int] = []
-        drawn: bytes | object | None = _REDRAW
+        read: list[int] = []
+        body: bytes | object | None = _REDRAW
         if cover is not None and hidden and 0 <= cover < len(sources):
-            drawn = _draw(sources, bounds, undrawn, skip=frozenset(hidden), cover=cover)
-        if drawn is _REDRAW:
+            body = _draw(sources, bounds, undrawn, read, skip=frozenset(hidden), cover=cover)
+        if body is _REDRAW:
             undrawn.clear()
-            drawn = _draw(sources, bounds, undrawn)
+            read.clear()
+            body = _draw(sources, bounds, undrawn, read)
         if failed is not None:
             failed.extend(undrawn)
-        return drawn  # type: ignore[return-value]
+        if drawn is not None:
+            drawn.extend(read)
+        return body  # type: ignore[return-value]
     finally:
         gdal.PopErrorHandler()
 
@@ -131,6 +137,7 @@ def _draw(
     sources: Sequence[str],
     bounds: tuple[float, float, float, float],
     undrawn: list[int],
+    read: list[int],
     *,
     skip: frozenset[int] = frozenset(),
     cover: int | None = None,
@@ -164,6 +171,8 @@ def _draw(
             undrawn.append(index)
             if index == cover:
                 return _REDRAW
+        else:
+            read.append(index)
         drew = drew or warped
     if not drew:
         return None

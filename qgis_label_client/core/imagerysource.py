@@ -571,6 +571,19 @@ def tile_bounds_wgs84(z: int, x: int, y: int) -> tuple[float, float, float, floa
     return (x / 2**z * 360.0 - 180.0, lat(y + 1), (x + 1) / 2**z * 360.0 - 180.0, lat(y))
 
 
+#: The latitude Web Mercator's square world ends at, north and south.
+_MERCATOR_LATITUDE = 85.0511287798066
+
+
+def tile_at(lon: float, lat: float, z: int) -> tuple[int, int]:
+    """``(x, y)`` of the XYZ tile at zoom ``z`` that holds a point in degrees."""
+    count = 2**z
+    lat = max(-_MERCATOR_LATITUDE, min(_MERCATOR_LATITUDE, lat))
+    x = math.floor((lon + 180.0) / 360.0 * count)
+    y = math.floor((1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * count)
+    return max(0, min(count - 1, x)), max(0, min(count - 1, y))
+
+
 def zoom_scale(z: int) -> float:
     """The scale denominator at which XYZ zoom ``z`` is drawn, at the equator."""
     return (2 * _WORLD / TILE_SIZE / 2**z) / _SCREEN_PIXEL_M
@@ -1252,3 +1265,55 @@ class TileMemory:
         with self._lock:
             self._tiles.clear()
             self._total = 0
+
+
+class TileUndrawn:
+    """Which images each tile of the combined layer could not draw, as it was last drawn.
+
+    What shows at a point is what the tile there drew. An image that could not be drawn
+    in one tile, or in one rendering, is still the image on top where another tile drew
+    it, so this is asked tile by tile. Small and in memory; the tiles longest unasked for
+    are dropped first. Cleared, like :class:`TileMemory`, whenever what the layer shows
+    changes.
+    """
+
+    def __init__(self, most: int = 4096) -> None:
+        self._most = most
+        self._lock = threading.Lock()
+        self._tiles: OrderedDict[TileRef, tuple[int, frozenset[str]]] = OrderedDict()
+        self._asked = 0
+
+    def put(self, tile: TileRef, undrawn: Iterable[str]) -> None:
+        """``tile`` was drawn just now, without the images ``undrawn`` (capture ids)."""
+        with self._lock:
+            self._asked += 1
+            self._tiles[tile] = (self._asked, frozenset(undrawn))
+            self._tiles.move_to_end(tile)
+            while len(self._tiles) > self._most:
+                self._tiles.popitem(last=False)
+
+    def touch(self, tile: TileRef) -> None:
+        """``tile`` was served again as it was drawn: it is the one asked for last there."""
+        with self._lock:
+            found = self._tiles.get(tile)
+            if found is not None:
+                self._asked += 1
+                self._tiles[tile] = (self._asked, found[1])
+                self._tiles.move_to_end(tile)
+
+    def at(self, lon: float, lat: float, asset: str, generation: int) -> frozenset[str] | None:
+        """The images the tile over a point could not draw, or ``None`` when no tile there
+        is known. Tiles of several zooms may hold the point: the one asked for last is the
+        one on the map."""
+        latest: tuple[int, frozenset[str]] | None = None
+        with self._lock:
+            for z in range(MOSAIC_MIN_ZOOM, MOSAIC_MAX_ZOOM + 1):
+                x, y = tile_at(lon, lat, z)
+                found = self._tiles.get(TileRef(asset, generation, z, x, y))
+                if found is not None and (latest is None or found[0] > latest[0]):
+                    latest = found
+        return latest[1] if latest is not None else None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._tiles.clear()

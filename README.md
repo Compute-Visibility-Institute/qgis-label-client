@@ -450,7 +450,8 @@ into QGIS as ordinary raster layers, without downloading whole files.
   the same instant the finer one is on top, then the capture id decides. A label drawn
   over it defaults its valid-from date to the image drawn at the middle of the view: the
   topmost one whose footprint holds that point, not one with a hole there, nor one that
-  cannot be read just now.
+  the tile drawn there could not read. An image that could not be read in another tile,
+  or in the other rendering, still gives the date where it is drawn.
 - **An image wholly under newer images starts off**, and nothing of it is downloaded:
   its outline is grey, like an image you left out. The rule is the web viewer's
   (labeling-platform#104):
@@ -465,10 +466,13 @@ into QGIS as ordinary raster layers, without downloading whole files.
     failing. When storage or the server fails an image, or GDAL cannot read it, the
     images under it are drawn until it can be drawn again: it is tried again after half
     a minute, then, for as long as it stays unreadable, at longer and longer intervals
-    up to 15 minutes, and at the next sign-in. The wait is each image's own: one that
-    was drawn again and fails later waits half a minute again, and does not wait for an
-    image that stays unreadable. Turning off the image that covered another brings that
-    one back;
+    up to 15 minutes, and at the next sign-in. The wait is each image's own, and each
+    is tried again when its own wait is over: one that was drawn again and fails later
+    waits half a minute again, an image new to failing does not wait for one that stays
+    unreadable, and that one is not tried sooner for it. An image counts as still
+    unreadable until a tile has drawn it again, and for five minutes after a retry if
+    another tile still fails on it then. Turning off the image that covered another
+    brings that one back;
   - each covering outline reaches 0.25 m beyond itself, for rounding: an image's edge
     may stand that far outside the outline over it, and a seam between two outlines over
     it is closed up to 0.5 m;
@@ -480,7 +484,10 @@ into QGIS as ordinary raster layers, without downloading whole files.
     one on either side of the edge they share, cover what lies across it, and an image
     retaken over the same area is covered by the newer one. Two covering images on the
     same side of an edge -- two retakes with one outline, both drawn -- do not do this
-    for each other. Here the plugin is stricter than the web viewer, which
+    for each other. One outline of several parts that meet along an edge has it from both
+    sides itself, and loses nothing there; one stored with a ring that crosses itself
+    has no side to go by, and does this for no other. Here the plugin is stricter than
+    the web viewer, which
     leaves no such band; an outline the platform traced from the pixels has a corner
     every few tens of metres and is read the same by both.
 

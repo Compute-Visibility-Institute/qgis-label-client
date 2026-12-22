@@ -688,6 +688,45 @@ def test_rendered_tiles_are_kept_in_memory_least_recently_used_first():
     assert memory.get("a") is None
 
 
+def test_the_tile_holding_a_point():
+    assert rules.tile_at(0.0, 0.0, 1) == (1, 1)
+    assert rules.tile_at(-180.0, 89.0, 3) == (0, 0)
+    assert rules.tile_at(180.0, -89.0, 3) == (7, 7)
+    # A tile's own middle is in it, at any zoom.
+    for z, x, y in ((10, 830, 381), (16, 27307, 30924), (20, 5, 1_000_000)):
+        west, south, east, north = rules.tile_bounds_wgs84(z, x, y)
+        assert rules.tile_at((west + east) / 2, (south + north) / 2, z) == (x, y)
+
+
+def test_what_a_tile_could_not_draw_is_kept_for_the_points_it_holds():
+    memory = rules.TileUndrawn(most=3)
+    lon, lat = 112.0, 41.0
+
+    def tile(z: int, generation: int = 1, asset: str = "visual") -> rules.TileRef:
+        return rules.TileRef(asset, generation, z, *rules.tile_at(lon, lat, z))
+
+    assert memory.at(lon, lat, "visual", 1) is None
+    memory.put(tile(14), ["a"])
+    assert memory.at(lon, lat, "visual", 1) == {"a"}
+    # Not for the other rendering, another generation, or a point outside the tile.
+    assert memory.at(lon, lat, "nir", 1) is None
+    assert memory.at(lon, lat, "visual", 2) is None
+    assert memory.at(lon + 1, lat, "visual", 1) is None
+    # Of the tiles at several zooms that hold the point, the one asked for last.
+    memory.put(tile(15), [])
+    assert memory.at(lon, lat, "visual", 1) == frozenset()
+    memory.touch(tile(14))
+    assert memory.at(lon, lat, "visual", 1) == {"a"}
+    # Only so many are kept, the tiles longest unasked for going first.
+    memory.put(tile(16), ["b"])
+    memory.put(tile(17), ["c"])
+    assert memory.at(lon, lat, "visual", 1) == {"c"}
+    memory.touch(tile(15))  # dropped: nothing to bring forward
+    assert memory.at(lon, lat, "visual", 1) == {"c"}
+    memory.clear()
+    assert memory.at(lon, lat, "visual", 1) is None
+
+
 def test_logs_lose_signatures_and_the_session_token():
     text = (
         "Error transferring https://storage.googleapis.com/b/o.tif?X-Goog-Algorithm=GOOG4"
