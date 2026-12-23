@@ -280,6 +280,25 @@ def test_the_image_at_a_point_is_not_one_with_a_hole_there():
     assert rules.MosaicIndex((old, box)).at(-29.999, 10.001, "visual") == box
 
 
+def test_the_image_at_a_point_is_not_one_that_cannot_be_drawn():
+    old = capture(1, OLD, AROUND)
+    new = capture(2, NEW, AREA)
+    index = rules.MosaicIndex((old, new))
+    assert index.at(-29.95, 10.05, "visual") == new
+    # What shows where the newer image would be is the image under it.
+    assert index.at(-29.95, 10.05, "visual", skip={new.capture_id}) == old
+    assert index.at(-29.95, 10.05, "visual", skip={new.capture_id, old.capture_id}) is None
+
+
+def test_which_way_round_a_ring_is_walked():
+    ring = [(-30.0, 10.0), (-29.9, 10.0), (-29.9, 10.1), (-30.0, 10.1), (-30.0, 10.0)]
+    assert rules.anticlockwise(ring) and not rules.anticlockwise(ring[::-1])
+    # A few metres across, far from the origin: still told apart.
+    small = [(112.0, 41.0), (112.00001, 41.0), (112.00001, 41.00001), (112.0, 41.0)]
+    assert rules.anticlockwise(small) and not rules.anticlockwise(small[::-1])
+    assert not rules.anticlockwise(())
+
+
 def test_an_image_somebody_turned_on_is_read_even_under_a_newer_outline():
     old = capture(1, OLD, AREA)
     new = capture(2, NEW, AROUND)

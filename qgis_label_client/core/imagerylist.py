@@ -148,7 +148,8 @@ def _words(state: str, custom_order: bool) -> tuple[str, str]:
         FAILING: (
             "Could not be read; trying again",
             "The image could not be read just now, so the images under it are drawn. It "
-            "is tried again by itself, at longer and longer intervals.",
+            "is tried again by itself: after half a minute, then at longer and longer "
+            "intervals for as long as it cannot be read.",
         ),
         UNAVAILABLE: (
             "No Visual or NIR image",

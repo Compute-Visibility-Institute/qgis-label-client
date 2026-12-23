@@ -101,6 +101,11 @@ def layer_source(port: int, token: str, ref: AssetRef) -> str:
     return "/vsicurl/" + source_url(port, token, ref)
 
 
+def capture_url(port: int, token: str, capture_id: str) -> str:
+    """What the URL of every rendering of one image starts with, on the local proxy."""
+    return f"http://{_HOST}:{int(port)}/{token}/{ROUTE}/{capture_id}/"
+
+
 def parse_source(source: str | None) -> AssetRef | None:
     """The asset a layer source streams, or ``None`` for any other source."""
     if not source or ROUTE not in source:
@@ -571,9 +576,42 @@ def tile_bounds_wgs84(z: int, x: int, y: int) -> tuple[float, float, float, floa
     return (x / 2**z * 360.0 - 180.0, lat(y + 1), (x + 1) / 2**z * 360.0 - 180.0, lat(y))
 
 
+#: The latitude Web Mercator's square world ends at, north and south.
+_MERCATOR_LATITUDE = 85.0511287798066
+
+
+def tile_at(lon: float, lat: float, z: int) -> tuple[int, int]:
+    """``(x, y)`` of the XYZ tile at zoom ``z`` that holds a point in degrees."""
+    count = 2**z
+    lat = max(-_MERCATOR_LATITUDE, min(_MERCATOR_LATITUDE, lat))
+    x = math.floor((lon + 180.0) / 360.0 * count)
+    y = math.floor((1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * count)
+    return max(0, min(count - 1, x)), max(0, min(count - 1, y))
+
+
+def zoom_resolution(z: int) -> float:
+    """Web Mercator metres to a pixel of an XYZ tile at zoom ``z``."""
+    return 2 * _WORLD / TILE_SIZE / 2**z
+
+
 def zoom_scale(z: int) -> float:
     """The scale denominator at which XYZ zoom ``z`` is drawn, at the equator."""
-    return (2 * _WORLD / TILE_SIZE / 2**z) / _SCREEN_PIXEL_M
+    return zoom_resolution(z) / _SCREEN_PIXEL_M
+
+
+def zoom_drawn(metres_per_pixel: float) -> int:
+    """The zoom whose tiles QGIS draws the combined layer from, in a view of this many
+    Web Mercator metres to a pixel.
+
+    QGIS takes the zoom nearest in resolution, counted in metres and not in zoom levels:
+    it changes from one zoom to the next finer at three quarters of the coarser one's
+    resolution. Of the zooms the layer has; a view exactly between two is drawn from the
+    coarser.
+    """
+    return min(
+        range(MOSAIC_MIN_ZOOM, MOSAIC_MAX_ZOOM + 1),
+        key=lambda z: (abs(zoom_resolution(z) - metres_per_pixel), z),
+    )
 
 
 Point = tuple[float, float]
@@ -798,6 +836,19 @@ def drifting_edges(
             if drift >= least_m:
                 found.append((a, b, drift))
     return found
+
+
+def anticlockwise(ring: Ring) -> bool:
+    """Whether ``ring`` is walked anticlockwise, north up: what it encloses is then on the
+    left of each of its edges, and on the right of them when it is walked clockwise."""
+    if not ring:
+        return False
+    # Measured from the ring's first corner: degrees are large beside an image's extent.
+    x0, y0 = ring[0]
+    doubled = sum(
+        (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0) for (x1, y1), (x2, y2) in pairwise(ring)
+    )
+    return doubled > 0
 
 
 def _grow(box: Box, x: float, y: float) -> Box:
@@ -1176,7 +1227,9 @@ class MosaicIndex:
                 return TilePlan(records, index, hidden) if hidden else TilePlan(records)
         return TilePlan(records)
 
-    def at(self, lon: float, lat: float, asset: str) -> CaptureRecord | None:
+    def at(
+        self, lon: float, lat: float, asset: str, *, skip: Collection[str] = ()
+    ) -> CaptureRecord | None:
         """The shown capture drawn on top at a point, or ``None``.
 
         An image is at a point inside its footprint and outside the footprint's holes: a
@@ -1184,8 +1237,13 @@ class MosaicIndex:
         footprint that is only a box counts everywhere in the box. Its corners may be
         empty, with an older image showing through, but nothing says where: most of a box
         is pixels, so the box's image is the better guess for a label's date.
+
+        ``skip`` are shown images that cannot be drawn just now: what shows where one of
+        them would be is the image under it.
         """
         for record in reversed(self.covering((lon, lat, lon, lat), asset) or []):
+            if record.capture_id in skip:
+                continue
             if record.shape:
                 inside = any(_inside(polygon, lon, lat) for polygon in record.polygons)
             else:
@@ -1232,3 +1290,67 @@ class TileMemory:
         with self._lock:
             self._tiles.clear()
             self._total = 0
+
+
+class TileUndrawn:
+    """Which images each tile of the combined layer could not draw, as it was last drawn.
+
+    What shows at a point is what the tile there drew. An image that could not be drawn
+    in one tile, or in one rendering, is still the image on top where another tile drew
+    it, so this is asked tile by tile. Small and in memory; the tiles longest unasked for
+    are dropped first. Cleared, like :class:`TileMemory`, whenever what the layer shows
+    changes.
+    """
+
+    def __init__(self, most: int = 4096) -> None:
+        self._most = most
+        self._lock = threading.Lock()
+        self._tiles: OrderedDict[TileRef, tuple[int, frozenset[str]]] = OrderedDict()
+        self._asked = 0
+
+    def put(self, tile: TileRef, undrawn: Iterable[str]) -> None:
+        """``tile`` was drawn just now, without the images ``undrawn`` (capture ids)."""
+        with self._lock:
+            self._asked += 1
+            self._tiles[tile] = (self._asked, frozenset(undrawn))
+            self._tiles.move_to_end(tile)
+            while len(self._tiles) > self._most:
+                self._tiles.popitem(last=False)
+
+    def touch(self, tile: TileRef) -> None:
+        """``tile`` was served again as it was drawn: it is the one asked for last there."""
+        with self._lock:
+            found = self._tiles.get(tile)
+            if found is not None:
+                self._asked += 1
+                self._tiles[tile] = (self._asked, found[1])
+                self._tiles.move_to_end(tile)
+
+    def at(
+        self, lon: float, lat: float, asset: str, generation: int, zoom: int | None = None
+    ) -> frozenset[str] | None:
+        """The images the tile over a point could not draw, or ``None`` when no tile there
+        is known.
+
+        Tiles of several zooms may hold the point. The one on the map is the one at the
+        zoom the view is drawn from (``zoom``, :func:`zoom_drawn`), whenever it was asked
+        for: QGIS keeps the tiles it has drawn, and draws a zoom it comes back to without
+        asking for them again. With no tile known at that zoom, the nearest zoom that has
+        one, which is what QGIS shows until the right one arrives. With no ``zoom`` given,
+        or two zooms as near, the tile asked for last.
+        """
+        best: tuple[int, int, frozenset[str]] | None = None
+        with self._lock:
+            for z in range(MOSAIC_MIN_ZOOM, MOSAIC_MAX_ZOOM + 1):
+                x, y = tile_at(lon, lat, z)
+                found = self._tiles.get(TileRef(asset, generation, z, x, y))
+                if found is None:
+                    continue
+                away = abs(z - zoom) if zoom is not None else 0
+                if best is None or (away, -found[0]) < (best[0], -best[1]):
+                    best = (away, found[0], found[1])
+        return best[2] if best is not None else None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._tiles.clear()

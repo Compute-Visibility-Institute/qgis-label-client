@@ -4,6 +4,78 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Fixed
+
+- **Imagery: the wait before an unreadable image is tried again no longer grows for the
+  whole session.** Every failure of any image doubled one shared wait, which went back
+  to half a minute only at a sign-in. After a few short network failures every later one
+  left its image out for 15 minutes. The wait is now each image's own, and each image
+  is tried again when its own wait is over: it doubles only while that image is tried
+  again and fails again, and an image that fails for the first time, or again after it
+  was drawn, waits half a minute. An image new to failing does not wait for one that
+  stays unreadable. Nor is that one read again for it: a retry has GDAL forget the
+  failed read of the images it tries, not of every image, so the tiles over an image
+  still waiting do not read it again, and wait on it, at every other image's retry.
+- **Imagery: in a long outage, the combined layer is drawn again once for the images
+  that failed, not once for each.** Every retry draws the whole layer again. An image
+  goes along with another's retry when its own wait is nearly over: within ten seconds,
+  or within a third of that wait where it is longer, five minutes of the 15. Images
+  that failed minutes apart come to be tried together as their waits grow.
+- **Imagery: the waits count the time the computer was asleep.** They were timed by a
+  clock that stops during sleep on macOS and Linux: an image tried in the evening that
+  failed the next morning, before the network was back, counted as still unreadable
+  and waited up to 15 minutes. A wait that ended in the night is now over in the
+  morning, within a minute of waking, and a failure then waits half a minute.
+- **Imagery: an image that stays unreadable is told from one that fails anew by what was
+  tried, not by when it was heard of.** A read that hangs takes minutes to give up, and
+  a tile asked for before the image was tried again can report after it. Each report now
+  goes by when its tile was asked for: one from before the retry says nothing about it,
+  and one from after it counts however late it arrives. An image counts as having
+  recovered once a tile has drawn pixels of it, unless another tile fails on it within
+  five minutes of the retry. A tile inside the image's box and outside its pixels says
+  nothing either way. An image that was out of view after a retry, so that no tile
+  asked for it for 15 minutes, is not held to have stayed unreadable: if it fails when
+  it is next in view, it waits half a minute.
+- **Imagery: a server error on a single image's layer no longer resets the combined
+  layer.** While such a layer could not open, the reconnect tried every half minute also
+  put every unreadable image of the combined layer back to a half-minute wait and drew
+  the layer again. Only a sign-in or a renewal does that now, and the reconnect has
+  GDAL forget only the layers that could not open.
+- **Imagery: a label's default date over an image that cannot be read.** Over the
+  combined layer, the date comes from the image the tile at the middle of the view drew:
+  not from one over it that the tile could not read, and still from an image that could
+  not be read only in another tile or in the other rendering. The tile is the one of
+  the zoom the view is drawn from, which QGIS may have kept from earlier: not the tile
+  fetched last, which after zooming in and out again is one of another zoom.
+- **Imagery: signing in again, or as somebody else, starts the combined layer afresh.**
+  A new sign-in to the account already signed in reuses the stored credentials, so the
+  imagery stream took it for a renewal: images the last sign-in was refused stayed left
+  out, and unreadable ones kept their waits. The plugin now tells the stream when
+  somebody has signed in, and both are forgotten at once. After signing in to another
+  account without signing out first, the layer kept the previous account's catalog,
+  refusals and drawn tiles. Those are forgotten too, and the new account's catalog is
+  read: also when only the footprints are shown and nothing has been streamed yet.
+- **Imagery: signing in after signing out, with only the footprints shown, reads the
+  catalog.** The sign-out emptied it and nothing read it again: Images in view stayed
+  empty beside the footprints of whoever had signed out.
+- **Imagery: an image that cannot be read is noticed after signing in as somebody else
+  while a sign-in had run out.** The stream went on waiting for a reconnect that had
+  already happened, and until the next renewal, up to an hour, such an image kept
+  hiding the images under it and was never tried again.
+- **Imagery: two covering images with one outline.** A long edge of a covering outline
+  kept its whole width wherever another covering outline had the very same edge. That is
+  right for two tiles on either side of the edge they share, and wrong for two retakes
+  with one outline, both drawn: an older image with another outline, reaching within a
+  few metres of that edge, could start off with a strip of it showing nothing. Only a
+  covering outline on the other side of the edge counts now. One outline of two parts
+  that meet along an edge counts as on both sides of it, so nothing opens there; and an
+  outline stored with a ring that crosses itself, whose sides cannot be told, closes no
+  edge for another.
+- **Tests: the README's command for the QGIS-only tests** sets `PROJ_DATA`, without which
+  one of the tile tests failed outside a running QGIS.
+
 ## [0.5.0] - 2026-12-21
 
 ### Changed

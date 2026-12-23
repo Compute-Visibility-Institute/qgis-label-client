@@ -90,6 +90,7 @@ def render(
     cover: int | None = None,
     hidden: Collection[int] = (),
     failed: list[int] | None = None,
+    drawn: list[int] | None = None,
 ) -> bytes | None:
     """The tile at ``bounds`` (EPSG:3857) drawn from ``sources``, bottom first.
 
@@ -103,21 +104,28 @@ def render(
     -- refused, gone, not signed in -- is skipped: one missing image must not blank its
     neighbours, and the access problem itself is reported by the stream that refused it.
     ``failed``, when given, is filled with the indices of the sources that could not be
-    drawn, so the caller can stop counting on them to hide anything.
+    drawn, so the caller can stop counting on them to hide anything; ``drawn``, when
+    given, with those whose pixels went into the tile. A source that opened and gave the
+    tile nothing is in neither: the tile lies in its box and outside its pixels, and
+    says nothing of whether they can be read.
     """
     gdal, _osr = _gdal()
     gdal.PushErrorHandler("CPLQuietErrorHandler")
     try:
         undrawn: list[int] = []
-        drawn: bytes | object | None = _REDRAW
+        read: list[int] = []
+        body: bytes | object | None = _REDRAW
         if cover is not None and hidden and 0 <= cover < len(sources):
-            drawn = _draw(sources, bounds, undrawn, skip=frozenset(hidden), cover=cover)
-        if drawn is _REDRAW:
+            body = _draw(sources, bounds, undrawn, read, skip=frozenset(hidden), cover=cover)
+        if body is _REDRAW:
             undrawn.clear()
-            drawn = _draw(sources, bounds, undrawn)
+            read.clear()
+            body = _draw(sources, bounds, undrawn, read)
         if failed is not None:
             failed.extend(undrawn)
-        return drawn  # type: ignore[return-value]
+        if drawn is not None:
+            drawn.extend(read)
+        return body  # type: ignore[return-value]
     finally:
         gdal.PopErrorHandler()
 
@@ -127,10 +135,20 @@ def render(
 _REDRAW = object()
 
 
+def _pixels(canvas) -> bytes | None:
+    """The tile as drawn so far, to tell whether a source put anything into it."""
+    try:
+        data = canvas.ReadRaster()
+    except RuntimeError:  # raised instead of None when GDAL's exceptions are on
+        return None
+    return bytes(data) if data is not None else None
+
+
 def _draw(
     sources: Sequence[str],
     bounds: tuple[float, float, float, float],
     undrawn: list[int],
+    read: list[int],
     *,
     skip: frozenset[int] = frozenset(),
     cover: int | None = None,
@@ -151,7 +169,9 @@ def _draw(
             dataset = gdal.OpenEx(source, gdal.OF_RASTER | gdal.OF_READONLY)
         except RuntimeError:
             dataset = None
+        before = None
         if dataset is not None:
+            before = _pixels(canvas)
             try:
                 # Into a dataset, Warp answers 1 or 0; a failed read is 0, not None,
                 # unless GDAL's exceptions are on, when it raises instead.
@@ -164,6 +184,10 @@ def _draw(
             undrawn.append(index)
             if index == cover:
                 return _REDRAW
+        elif before is not None and _pixels(canvas) != before:
+            # Read, and seen to be. Where the tile is outside the source's pixels Warp
+            # reads none and still answers 1: that is no word on whether they can be read.
+            read.append(index)
         drew = drew or warped
     if not drew:
         return None
