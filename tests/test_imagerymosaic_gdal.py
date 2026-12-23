@@ -19,11 +19,14 @@ TILE = (16, 30000, 30000)
 RED, BLUE = (200, 30, 30), (30, 30, 200)
 
 
-def _solid(name: str, colour, size: int = 64, pad: float = 0.25) -> str:
+def _solid(name: str, colour, size: int = 64, pad: float = 0.25, east: float = 0.0) -> str:
     """A flat-coloured raster in memory: larger than the tile by ``pad`` of its width on
-    every side, or, with a negative ``pad``, stopping that far short of its edges."""
+    every side, or, with a negative ``pad``, stopping that far short of its edges. Moved
+    ``east`` by so many widths of the tile."""
     minx, _miny, maxx, maxy = rules.tile_bounds_3857(*TILE)
     pad = (maxx - minx) * pad
+    shift = (maxx - minx) * east
+    minx, maxx = minx + shift, maxx + shift
     path = f"/vsimem/cover-test-{name}.tif"
     dataset = gdal.GetDriverByName("GTiff").Create(path, size, size, 3, gdal.GDT_Byte)
     width = (maxx - minx + 2 * pad) / size
@@ -171,3 +174,25 @@ def test_the_sources_that_were_read_are_named_too():
     drawn.clear()
     imagerymosaic.render([under, over], bounds, drawn=drawn)
     assert drawn == [0, 1]
+
+
+@pytest.mark.parametrize("exceptions", [False, True])
+def test_an_image_that_gave_the_tile_nothing_is_not_said_to_have_been_read(exceptions):
+    """A tile inside an image's box and outside its pixels. GDAL opens the image, reads
+    none of it and says all went well: no word on whether its pixels can be read."""
+    over = _solid("over", BLUE)
+    beside = _solid("beside", RED, east=3.0)
+    bounds = rules.tile_bounds_3857(*TILE)
+    drawn: list[int] = []
+    failed: list[int] = []
+    were_on = gdal.GetUseExceptions()
+    (gdal.UseExceptions if exceptions else gdal.DontUseExceptions)()
+    try:
+        png = imagerymosaic.render([beside, over], bounds, failed=failed, drawn=drawn)
+        assert _centre(png) == BLUE and (drawn, failed) == ([1], [])
+        # By itself it draws nothing, and has not failed either.
+        drawn.clear()
+        assert imagerymosaic.render([beside], bounds, failed=failed, drawn=drawn) is None
+    finally:
+        (gdal.UseExceptions if were_on else gdal.DontUseExceptions)()
+    assert (drawn, failed) == ([], [])

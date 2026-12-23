@@ -473,7 +473,7 @@ def test_an_image_that_cannot_be_drawn_hides_nothing_until_it_can_be(combined, m
     combined.broken.clear()
     combined.read.clear()
     _retry(combined)
-    assert forgotten == ["http://127.0.0.1:8123/tok/"]
+    assert forgotten == [rules.capture_url(8123, "tok", COVER.capture_id)]
     assert streaming._failing == frozenset() and streaming._retry_due is None
     assert streaming._generation > generation
     assert streaming._covered == {COVERED.capture_id}
@@ -632,16 +632,21 @@ def test_each_failing_image_waits_its_own_wait(combined, monkeypatch):
             timers.append((delay, call))
 
     monkeypatch.setattr(imagerystream, "QTimer", SimpleNamespace(singleShot=single_shot))
+
+    def pending_ms() -> int:
+        """How long until the retry that is pending. Its timer may come sooner."""
+        return round((streaming._retry_due - combined.clock.now) * 1000)
+
     for _ in range(6):
         streaming._on_undrawn(COVER.capture_id)
         _retry(combined)
     streaming._on_undrawn(COVER.capture_id)
-    slow_wait, slow = timers[-1]
+    slow_wait, slow = pending_ms(), timers[-1][1]
     assert slow_wait == imagerystream._RETRY_DELAY_MAX_MS
     # Another image fails for the first time: the timer is brought forward for it.
     streaming._on_undrawn(COVERED.capture_id)
     quick_wait, quick = timers[-1]
-    assert quick_wait == imagerystream._RETRY_DELAY_MS and quick is not slow
+    assert quick_wait == imagerystream._RETRY_DELAY_MS == pending_ms() and quick is not slow
     combined.clock.now += quick_wait / 1000
     generation = streaming._generation
     quick()
@@ -649,7 +654,7 @@ def test_each_failing_image_waits_its_own_wait(combined, monkeypatch):
     # this retry is not one it can fail.
     assert streaming._failing == {COVER.capture_id} and streaming._generation > generation
     assert COVERED.capture_id in streaming._tried and COVER.capture_id not in streaming._tried
-    rest_wait, rest = timers[-1]
+    rest_wait, rest = pending_ms(), timers[-1][1]
     assert rest_wait == slow_wait - quick_wait
     # The timer that was replaced has nothing left to do.
     generation = streaming._generation
@@ -660,7 +665,86 @@ def test_each_failing_image_waits_its_own_wait(combined, monkeypatch):
     rest()
     assert streaming._failing == frozenset() and streaming._generation > generation
     streaming._on_undrawn(COVER.capture_id)
-    assert timers[-1][0] == imagerystream._RETRY_DELAY_MAX_MS
+    assert pending_ms() == imagerystream._RETRY_DELAY_MAX_MS
+
+
+def test_a_retry_has_gdal_read_again_only_the_images_it_tries(combined, monkeypatch):
+    """GDAL remembers a failed open, and that is all that keeps a tile from reading an
+    image that is still waiting. Forgotten for every image, each retry of one would have
+    the tiles over the others read those again, and wait on them, long before their turn."""
+    streaming = combined.streaming
+    _sign_in(streaming)
+    forgotten: list[str] = []
+    monkeypatch.setattr(
+        imagerystream, "_forget_gdal", lambda prefix, **_kwargs: forgotten.append(prefix)
+    )
+    for _ in range(4):
+        streaming._on_undrawn(COVER.capture_id)
+        _retry(combined)
+    streaming._on_undrawn(COVER.capture_id)
+    forgotten.clear()
+    streaming._on_undrawn(COVERED.capture_id)
+    _retry(combined)
+    assert streaming._failing == {COVER.capture_id}
+    assert forgotten == [rules.capture_url(8123, "tok", COVERED.capture_id)]
+    # An image replaced on the server is forgotten by itself too.
+    forgotten.clear()
+    streaming._on_problem(COVERED.capture_id, "visual", 409, "changed")
+    assert forgotten == [rules.capture_url(8123, "tok", COVERED.capture_id)]
+
+
+def test_no_retry_timer_outlasts_a_night_asleep(combined, monkeypatch):
+    """Qt's timers stand still while the computer sleeps, and the waits do not."""
+    streaming = combined.streaming
+    _sign_in(streaming)
+    timers: list[tuple[int, object]] = []
+
+    def single_shot(delay, call):
+        if delay:  # not the rebuild on the next turn of the event loop
+            timers.append((delay, call))
+
+    monkeypatch.setattr(imagerystream, "QTimer", SimpleNamespace(singleShot=single_shot))
+    for _ in range(6):
+        streaming._on_undrawn(COVER.capture_id)
+        _retry(combined)
+    streaming._on_undrawn(COVER.capture_id)
+    delay, look = timers[-1]
+    assert delay == imagerystream._RETRY_CHECK_MS < imagerystream._RETRY_DELAY_MAX_MS
+    # The timer comes with the wait not over: nothing is tried, and it is set again.
+    combined.clock.now += delay / 1000
+    generation = streaming._generation
+    look()
+    assert streaming._failing == {COVER.capture_id} and streaming._generation == generation
+    delay, look = timers[-1]
+    assert delay == imagerystream._RETRY_CHECK_MS
+    # Asleep all night. The wait ended hours ago, and the next look finds it so.
+    combined.clock.now += 8 * 3600
+    look()
+    assert streaming._failing == frozenset() and streaming._generation > generation
+
+
+def test_the_clock_goes_on_while_the_computer_sleeps():
+    times = SimpleNamespace(monotonic=100.0, wall=1_700_000_000.0)
+    clock = imagerystream._Clock(lambda: times.monotonic, lambda: times.wall)
+    start = clock()
+
+    def passes(awake: float, wall: float | None = None) -> float:
+        times.monotonic += awake
+        times.wall += awake if wall is None else wall
+        return clock() - start
+
+    assert passes(30) == pytest.approx(30)
+    # Asleep for a night: the monotonic clock stood still for all but a minute of it.
+    night = 15 * 3600
+    assert passes(60, 60 + night) == pytest.approx(90 + night)
+    # The wall clock set back an hour takes nothing away, and nothing is added after.
+    assert passes(10, 10 - 3600) == pytest.approx(100 + night)
+    assert passes(10) == pytest.approx(110 + night)
+    # The two clocks drifting a little apart is not sleep.
+    assert passes(100, 100 + imagerystream._ASLEEP_S / 2) == pytest.approx(210 + night)
+    # It is the clock the retries go by.
+    streaming = imagerystream.ImageryStreaming(SimpleNamespace())
+    assert isinstance(streaming._clock, imagerystream._Clock)
 
 
 def test_images_that_failed_together_are_tried_together(combined):
@@ -679,6 +763,46 @@ def test_images_that_failed_together_are_tried_together(combined):
     streaming._on_undrawn(COVERED.capture_id)
     _retry(combined)
     assert streaming._failing == {COVERED.capture_id} and streaming._retry_due is not None
+
+
+def test_images_whose_long_waits_end_minutes_apart_fall_into_step(combined):
+    """In an outage that lasts, images fail as the map is moved, seconds or minutes apart.
+    Every retry draws the whole layer again: one for each image would do so all the time."""
+    streaming = combined.streaming
+    _sign_in(streaming)
+    longest = imagerystream._RETRY_DELAY_MAX_MS / 1000
+    apart = longest / imagerystream._RETRY_TOGETHER_PART - 1
+    assert apart > 10 * imagerystream._RETRY_TOGETHER_S
+
+    def waiting(second_after: float) -> None:
+        now = combined.clock.now
+        streaming._waits = {
+            COVER.capture_id: imagerystream._Wait(5, now + 20),
+            COVERED.capture_id: imagerystream._Wait(5, now + 20 + second_after),
+        }
+        streaming._failing = frozenset(streaming._waits)
+
+    waiting(apart)
+    # Looked at before either wait is over, nothing is tried, however near the first is.
+    generation = streaming._generation
+    streaming._retry_failing()
+    assert len(streaming._failing) == 2 and streaming._generation == generation
+    # The first wait over, the second goes with it: one retry, the layer drawn again once.
+    _retry(combined)
+    assert streaming._failing == frozenset() and streaming._generation == generation + 1
+    # Not an image with more of its wait to go than that.
+    waiting(apart + 2)
+    _retry(combined)
+    assert streaming._failing == {COVERED.capture_id}
+    # Nor one whose own wait is a short one, though it ends as soon after.
+    now = combined.clock.now
+    streaming._waits = {
+        COVER.capture_id: imagerystream._Wait(5, now),
+        COVERED.capture_id: imagerystream._Wait(0, now + 3 * imagerystream._RETRY_TOGETHER_S),
+    }
+    streaming._failing = frozenset(streaming._waits)
+    _retry(combined)
+    assert streaming._failing == {COVERED.capture_id}
 
 
 def test_a_reconnect_tries_every_failing_image_afresh(combined):
@@ -712,23 +836,65 @@ def test_a_reconnect_after_a_server_error_leaves_the_waits_of_failing_images_alo
     streaming = combined.streaming
     _sign_in(streaming)
     monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: [object()])
-    monkeypatch.setattr(imagerystream, "_forget_gdal", lambda prefix, **_kwargs: None)
+    forgotten: list[str] = []
+    monkeypatch.setattr(
+        imagerystream, "_forget_gdal", lambda prefix, **_kwargs: forgotten.append(prefix)
+    )
     streaming.ensure_started = lambda: streaming._proxy
     streaming._refresh_mosaic_layers = lambda: None
     for _ in range(3):
         streaming._on_undrawn(COVER.capture_id)
         _retry(combined)
     streaming._on_undrawn(COVER.capture_id)
+    forgotten.clear()
     due, generation = streaming._retry_due, streaming._generation
     streaming.reconnect_layers(afresh=False)
     assert streaming._failing == {COVER.capture_id}
     assert streaming._retry_due == due and streaming._generation == generation
     assert _wait_ms(streaming, COVER.capture_id) == 8 * imagerystream._RETRY_DELAY_MS
+    # Nor does GDAL forget that the image failed, or the next tile would read it again.
+    assert forgotten == []
     # After a sign-in or a renewal every image is tried afresh, at once.
     streaming.reconnect_layers()
+    assert forgotten == ["http://127.0.0.1:8123/tok/"]
     assert streaming._failing == frozenset() and streaming._generation > generation
     streaming._on_undrawn(COVER.capture_id)
     assert _wait_ms(streaming, COVER.capture_id) == imagerystream._RETRY_DELAY_MS
+
+
+def test_a_reconnect_after_a_server_error_has_gdal_forget_only_the_layers_that_cannot_open(
+    combined, monkeypatch
+):
+    streaming = combined.streaming
+    _sign_in(streaming)
+    other = AssetRef(COVER.capture_id, "analysis")
+
+    def single(ref: AssetRef):
+        return SimpleNamespace(
+            id=lambda: ref.key,
+            source=lambda: rules.layer_source(8123, "tok", ref),
+            triggerRepaint=lambda: None,
+        )
+
+    shut, fine = single(REF), single(other)
+    monkeypatch.setattr(
+        imagerystream, "streamed_layers", lambda *_args: [(shut, REF), (fine, other)]
+    )
+    monkeypatch.setattr(imagerystream, "_usable", lambda layer: layer is fine)
+    forgotten: list[str] = []
+    monkeypatch.setattr(
+        imagerystream, "_forget_gdal", lambda prefix, **_kwargs: forgotten.append(prefix)
+    )
+    streaming.ensure_started = lambda: streaming._proxy
+    reopened: list[list[str]] = []
+    streaming._reopen = lambda layer_ids: reopened.append(list(layer_ids))
+    streaming.reconnect_layers(afresh=False)
+    assert forgotten == [rules.source_url(8123, "tok", REF)]
+    assert reopened == [[REF.key]]
+    # A sign-in or a renewal forgets everything, as before.
+    forgotten.clear()
+    streaming.reconnect_layers()
+    assert forgotten == ["http://127.0.0.1:8123/tok/"]
 
 
 def test_the_reconnect_a_server_error_schedules_is_not_one_afresh(combined, monkeypatch):
@@ -758,7 +924,7 @@ def _signed_in_as(combined, email: str, authcfg: str = "cfg", *, signed_in: bool
     streaming._service = SimpleNamespace(
         check_open=lambda: None, reset=lambda: None, retry=lambda: None
     )
-    streaming._cache = lambda: SimpleNamespace(bind_owner=lambda _owner: False)
+    streaming._cache = lambda: SimpleNamespace(bind_owner=lambda _owner: False, clear=lambda: None)
     paths = {
         "signed_urls_path": "/v1/signed-urls",
         "imagery_catalog_path": "/v1/imagery/catalog",
@@ -874,6 +1040,58 @@ def test_another_account_reads_its_catalog_with_only_the_footprints_shown(combin
     assert (loaded, reconnected) == ([1], [1])
 
 
+def test_signing_in_after_signing_out_reads_the_catalog_with_only_the_footprints_shown(
+    combined, monkeypatch
+):
+    """The sign-out emptied the catalog, and the footprints on the map are still those of
+    whoever signed out."""
+    streaming = combined.streaming
+    streaming._proxy = None
+    _signed_in_as(combined, "somebody@example.org")
+    timers: list = []
+    monkeypatch.setattr(
+        imagerystream,
+        "QTimer",
+        SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
+    )
+    footprints = SimpleNamespace(fields=lambda: SimpleNamespace(indexOf=lambda _name: -1))
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: footprints)
+    loaded: list[int] = []
+    streaming._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
+    streaming.sign_out()
+    assert streaming._records is None and loaded == []
+    _signed_in_as(combined, "another@example.org", signed_in=True)
+    for call in timers:
+        call()
+    assert loaded == [1]
+    # The same sign-in told of again reads nothing more: that read is under way.
+    timers.clear()
+    _signed_in_as(combined, "another@example.org", signed_in=True)
+    for call in timers:
+        call()
+    assert loaded == [1]
+
+
+def test_another_account_after_a_sign_in_ran_out_hears_of_images_that_cannot_be_drawn(
+    combined, monkeypatch
+):
+    """A sign-in that ran out leaves a reconnect wanted, and failed draws unheard until
+    it comes. Signing in as somebody else is that reconnect."""
+    streaming = combined.streaming
+    _signed_in_as(combined, "somebody@example.org")
+    monkeypatch.setattr(
+        imagerystream, "QTimer", SimpleNamespace(singleShot=lambda _delay, _call: None)
+    )
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: [object()])
+    monkeypatch.setattr(imagerystream, "_forget_gdal", lambda prefix, **_kwargs: None)
+    streaming._refresh_mosaic_layers = lambda: None
+    streaming._needs_reconnect = True  # a 401 came: the last account's sign-in ran out
+    _signed_in_as(combined, "another@example.org", signed_in=True)
+    assert not streaming._needs_reconnect
+    streaming._on_undrawn(COVER.capture_id)
+    assert streaming._failing == {COVER.capture_id}
+
+
 def test_a_label_takes_its_date_from_the_image_drawn_not_one_that_cannot_be(combined):
     streaming = combined.streaming
     _sign_in(streaming)
@@ -925,6 +1143,50 @@ def test_a_label_takes_its_date_from_what_the_tile_under_the_view_drew(combined)
     streaming._rebuild_changed()
     draw_the_middle()
     assert streaming._capture_in_view(layer).stac_id == COVERED.stac_id
+
+
+def test_a_label_takes_its_date_from_the_tile_of_the_zoom_the_view_is_drawn_from(combined):
+    """QGIS keeps the tiles it has drawn, and coming back to a zoom asks for none of them
+    again: the tile asked for last is then one of another zoom, not the one on the map."""
+    streaming = combined.streaming
+    _sign_in(streaming)
+    _relay_to(streaming)
+    # Two images known by their boxes only: neither covers, so one that cannot be drawn
+    # changes nothing of what the layer draws, and no tile is drawn again for it.
+    under = COVERED
+    top = capture(3, NEW, (-30.05, 9.95, -29.85, 10.15), outline=False)
+    streaming._records = (under, top)
+    streaming._rebuild_index()
+    layer = _combined_layer()
+    centre = (-29.95, 10.05)
+    view = SimpleNamespace(zoom=14)
+    streaming._view_centre = lambda: centre
+    streaming._view_zoom = lambda: view.zoom
+
+    def draw_the_middle() -> None:
+        x, y = rules.tile_at(*centre, view.zoom)
+        tile = rules.TileRef("visual", streaming._generation, view.zoom, x, y)
+        streaming._render_tile(tile)
+
+    draw_the_middle()
+    assert streaming._capture_in_view(layer).stac_id == top.stac_id
+    # Zoomed in, the tile in the middle cannot draw the image on top.
+    view.zoom = 15
+    combined.broken.add(top.capture_id)
+    generation = streaming._generation
+    draw_the_middle()
+    streaming._rebuild_changed()
+    assert streaming._failing == {top.capture_id} and streaming._generation == generation
+    assert streaming._capture_in_view(layer).stac_id == under.stac_id
+    # Zoomed out again, QGIS draws the tile it kept, which shows the image on top.
+    view.zoom = 14
+    assert streaming._capture_in_view(layer).stac_id == top.stac_id
+    # At a zoom with no tile known yet, the nearest one that is: what QGIS shows till then.
+    view.zoom = 17
+    assert streaming._capture_in_view(layer).stac_id == under.stac_id
+    # With the view's zoom not to be had, the tile asked for last.
+    view.zoom = None
+    assert streaming._capture_in_view(layer).stac_id == under.stac_id
 
 
 def test_a_failed_draw_is_not_counted_while_signed_out_or_while_the_sign_in_is_renewed(combined):

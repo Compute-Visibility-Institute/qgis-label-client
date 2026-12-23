@@ -451,7 +451,10 @@ into QGIS as ordinary raster layers, without downloading whole files.
   over it defaults its valid-from date to the image drawn at the middle of the view: the
   topmost one whose footprint holds that point, not one with a hole there, nor one that
   the tile drawn there could not read. An image that could not be read in another tile,
-  or in the other rendering, still gives the date where it is drawn.
+  or in the other rendering, still gives the date where it is drawn. The tile that
+  counts is the one of the zoom the view is drawn from. QGIS keeps the tiles it has
+  drawn, so that is not always the tile fetched last: after zooming in and out again,
+  the last one fetched is the closer one.
 - **An image wholly under newer images starts off**, and nothing of it is downloaded:
   its outline is grey, like an image you left out. The rule is the web viewer's
   (labeling-platform#104):
@@ -468,13 +471,18 @@ into QGIS as ordinary raster layers, without downloading whole files.
     a minute, then, for as long as it stays unreadable, at longer and longer intervals
     up to 15 minutes, and at the next sign-in. The wait is each image's own, and each
     is tried again when its own wait is over: one that was drawn again and fails later
-    waits half a minute again, an image new to failing does not wait for one that stays
-    unreadable, and that one is not tried sooner for it. An image counts as still
-    unreadable until a tile has drawn it again, and for five minutes after a retry if
-    another tile still fails on it then. One that was out of view after a retry, so
-    that no tile asked for it for 15 minutes, starts at half a minute again if it fails
-    when it is next in view. Turning off the image that covered another brings that one
-    back;
+    waits half a minute again, and an image new to failing does not wait for one that
+    stays unreadable. Nor is that one read again for it: only the images being tried
+    are. An image goes along with another's retry when its own wait is nearly over,
+    within ten seconds or a third of that wait. Each retry draws the whole layer
+    again, so images that fail minutes apart in a long outage come to be tried
+    together, and the layer is drawn again once for all of them. The waits count the
+    time the computer was asleep: one that ended in the night is over in the morning,
+    within a minute of waking. An image counts as still unreadable until a tile has
+    drawn pixels of it again, and for five minutes after a retry if another tile still
+    fails on it then. One that was out of view after a retry, so that no tile asked
+    for it for 15 minutes, starts at half a minute again if it fails when it is next
+    in view. Turning off the image that covered another brings that one back;
   - each covering outline reaches 0.25 m beyond itself, for rounding: an image's edge
     may stand that far outside the outline over it, and a seam between two outlines over
     it is closed up to 0.5 m;
@@ -563,7 +571,9 @@ signed URLs live only in memory and are kept out of logs and copied traces.
 - The cache belongs to the account that filled it: signing in as someone else empties it.
 - **Sign out** deletes the whole cache and stops streamed layers drawing (they show as
   unavailable). Signing in again reopens them with their styles, including layers that
-  could not open when the project was loaded.
+  could not open when the project was loaded, and reads the catalog of whoever signed
+  in: for the combined layer, and for the footprints and **Images in view** when only
+  the footprints are shown.
 - When a project opens, all its streamed images are confirmed at once. An image that is
   not cached yet still has to be fetched before QGIS can show its layer, so the first
   open on a new computer waits about one round trip to the server.
@@ -981,7 +991,8 @@ Three test files need QGIS's own libraries and are skipped without them:
 `test_imagerycover_geos.py` (which images cover which, by GEOS),
 `test_imagerymosaic_gdal.py` (tiles drawn by GDAL from flat colours made in memory) and
 `test_dockwidget_imagery_qt.py` (the Images in view list in a real Qt, with no window
-system). On macOS, with pytest installed into a directory of its own:
+system, and the zoom QGIS draws a view's tiles from). On macOS, with pytest installed
+into a directory of its own:
 
 ```bash
 PYTHONPATH=<that directory> PROJ_DATA=/Applications/QGIS.app/Contents/Resources/qgis/proj \

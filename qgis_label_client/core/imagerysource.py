@@ -101,6 +101,11 @@ def layer_source(port: int, token: str, ref: AssetRef) -> str:
     return "/vsicurl/" + source_url(port, token, ref)
 
 
+def capture_url(port: int, token: str, capture_id: str) -> str:
+    """What the URL of every rendering of one image starts with, on the local proxy."""
+    return f"http://{_HOST}:{int(port)}/{token}/{ROUTE}/{capture_id}/"
+
+
 def parse_source(source: str | None) -> AssetRef | None:
     """The asset a layer source streams, or ``None`` for any other source."""
     if not source or ROUTE not in source:
@@ -584,9 +589,29 @@ def tile_at(lon: float, lat: float, z: int) -> tuple[int, int]:
     return max(0, min(count - 1, x)), max(0, min(count - 1, y))
 
 
+def zoom_resolution(z: int) -> float:
+    """Web Mercator metres to a pixel of an XYZ tile at zoom ``z``."""
+    return 2 * _WORLD / TILE_SIZE / 2**z
+
+
 def zoom_scale(z: int) -> float:
     """The scale denominator at which XYZ zoom ``z`` is drawn, at the equator."""
-    return (2 * _WORLD / TILE_SIZE / 2**z) / _SCREEN_PIXEL_M
+    return zoom_resolution(z) / _SCREEN_PIXEL_M
+
+
+def zoom_drawn(metres_per_pixel: float) -> int:
+    """The zoom whose tiles QGIS draws the combined layer from, in a view of this many
+    Web Mercator metres to a pixel.
+
+    QGIS takes the zoom nearest in resolution, counted in metres and not in zoom levels:
+    it changes from one zoom to the next finer at three quarters of the coarser one's
+    resolution. Of the zooms the layer has; a view exactly between two is drawn from the
+    coarser.
+    """
+    return min(
+        range(MOSAIC_MIN_ZOOM, MOSAIC_MAX_ZOOM + 1),
+        key=lambda z: (abs(zoom_resolution(z) - metres_per_pixel), z),
+    )
 
 
 Point = tuple[float, float]
@@ -1301,18 +1326,30 @@ class TileUndrawn:
                 self._tiles[tile] = (self._asked, found[1])
                 self._tiles.move_to_end(tile)
 
-    def at(self, lon: float, lat: float, asset: str, generation: int) -> frozenset[str] | None:
+    def at(
+        self, lon: float, lat: float, asset: str, generation: int, zoom: int | None = None
+    ) -> frozenset[str] | None:
         """The images the tile over a point could not draw, or ``None`` when no tile there
-        is known. Tiles of several zooms may hold the point: the one asked for last is the
-        one on the map."""
-        latest: tuple[int, frozenset[str]] | None = None
+        is known.
+
+        Tiles of several zooms may hold the point. The one on the map is the one at the
+        zoom the view is drawn from (``zoom``, :func:`zoom_drawn`), whenever it was asked
+        for: QGIS keeps the tiles it has drawn, and draws a zoom it comes back to without
+        asking for them again. With no tile known at that zoom, the nearest zoom that has
+        one, which is what QGIS shows until the right one arrives. With no ``zoom`` given,
+        or two zooms as near, the tile asked for last.
+        """
+        best: tuple[int, int, frozenset[str]] | None = None
         with self._lock:
             for z in range(MOSAIC_MIN_ZOOM, MOSAIC_MAX_ZOOM + 1):
                 x, y = tile_at(lon, lat, z)
                 found = self._tiles.get(TileRef(asset, generation, z, x, y))
-                if found is not None and (latest is None or found[0] > latest[0]):
-                    latest = found
-        return latest[1] if latest is not None else None
+                if found is None:
+                    continue
+                away = abs(z - zoom) if zoom is not None else 0
+                if best is None or (away, -found[0]) < (best[0], -best[1]):
+                    best = (away, found[0], found[1])
+        return best[2] if best is not None else None
 
     def clear(self) -> None:
         with self._lock:

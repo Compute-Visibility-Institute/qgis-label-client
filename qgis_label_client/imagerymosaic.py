@@ -105,7 +105,9 @@ def render(
     neighbours, and the access problem itself is reported by the stream that refused it.
     ``failed``, when given, is filled with the indices of the sources that could not be
     drawn, so the caller can stop counting on them to hide anything; ``drawn``, when
-    given, with those that were opened and read without a failure.
+    given, with those whose pixels went into the tile. A source that opened and gave the
+    tile nothing is in neither: the tile lies in its box and outside its pixels, and
+    says nothing of whether they can be read.
     """
     gdal, _osr = _gdal()
     gdal.PushErrorHandler("CPLQuietErrorHandler")
@@ -133,6 +135,15 @@ def render(
 _REDRAW = object()
 
 
+def _pixels(canvas) -> bytes | None:
+    """The tile as drawn so far, to tell whether a source put anything into it."""
+    try:
+        data = canvas.ReadRaster()
+    except RuntimeError:  # raised instead of None when GDAL's exceptions are on
+        return None
+    return bytes(data) if data is not None else None
+
+
 def _draw(
     sources: Sequence[str],
     bounds: tuple[float, float, float, float],
@@ -158,7 +169,9 @@ def _draw(
             dataset = gdal.OpenEx(source, gdal.OF_RASTER | gdal.OF_READONLY)
         except RuntimeError:
             dataset = None
+        before = None
         if dataset is not None:
+            before = _pixels(canvas)
             try:
                 # Into a dataset, Warp answers 1 or 0; a failed read is 0, not None,
                 # unless GDAL's exceptions are on, when it raises instead.
@@ -171,7 +184,9 @@ def _draw(
             undrawn.append(index)
             if index == cover:
                 return _REDRAW
-        else:
+        elif before is not None and _pixels(canvas) != before:
+            # Read, and seen to be. Where the tile is outside the source's pixels Warp
+            # reads none and still answers 1: that is no word on whether they can be read.
             read.append(index)
         drew = drew or warped
     if not drew:

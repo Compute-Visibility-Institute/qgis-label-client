@@ -698,6 +698,32 @@ def test_the_tile_holding_a_point():
         assert rules.tile_at((west + east) / 2, (south + north) / 2, z) == (x, y)
 
 
+def test_the_zoom_a_view_is_drawn_from_is_the_nearest_in_resolution():
+    """As QGIS chooses it, measured in QGIS 3.44: nearest in metres to a pixel."""
+    at = rules.zoom_resolution
+    assert at(0) * rules.TILE_SIZE == pytest.approx(2 * 20037508.342789244)
+    assert rules.zoom_scale(14) == pytest.approx(at(14) / 0.00028)
+    assert rules.zoom_drawn(at(14)) == 14
+    # It changes three quarters of the way to the finer zoom's resolution, not half-way
+    # between the two zooms.
+    assert rules.zoom_drawn(at(14) * 0.76) == 14
+    assert rules.zoom_drawn(at(14) * 0.74) == 15
+    assert rules.zoom_drawn(at(14) * 1.49) == 14
+    assert rules.zoom_drawn(at(14) * 1.51) == 13
+    # Only the zooms the layer has.
+    assert rules.zoom_drawn(at(3)) == rules.MOSAIC_MIN_ZOOM
+    assert rules.zoom_drawn(at(25)) == rules.MOSAIC_MAX_ZOOM
+
+
+def test_every_rendering_of_an_image_is_under_its_own_url():
+    ref = AssetRef("2c8aecc6-d81b-4280-9140-6e23d782a212", "nir")
+    start = rules.capture_url(8123, "tok", ref.capture_id)
+    assert rules.source_url(8123, "tok", ref).startswith(start)
+    other = AssetRef("2c8aecc6-d81b-4280-9140-6e23d782a213", "nir")
+    assert not rules.source_url(8123, "tok", other).startswith(start)
+    assert not rules.mosaic_url(8123, "tok", "nir", 1).startswith(start)
+
+
 def test_what_a_tile_could_not_draw_is_kept_for_the_points_it_holds():
     memory = rules.TileUndrawn(most=3)
     lon, lat = 112.0, 41.0
@@ -717,10 +743,18 @@ def test_what_a_tile_could_not_draw_is_kept_for_the_points_it_holds():
     assert memory.at(lon, lat, "visual", 1) == frozenset()
     memory.touch(tile(14))
     assert memory.at(lon, lat, "visual", 1) == {"a"}
+    # Told the zoom the view is drawn from, the tile of that zoom, whenever asked for.
+    assert memory.at(lon, lat, "visual", 1, 15) == frozenset()
+    assert memory.at(lon, lat, "visual", 1, 14) == {"a"}
+    # With none known at that zoom, the nearest zoom that has one.
+    assert memory.at(lon, lat, "visual", 1, 18) == frozenset()
+    assert memory.at(lon, lat, "visual", 1, 11) == {"a"}
     # Only so many are kept, the tiles longest unasked for going first.
     memory.put(tile(16), ["b"])
     memory.put(tile(17), ["c"])
     assert memory.at(lon, lat, "visual", 1) == {"c"}
+    # Two zooms as near as each other: the one asked for last.
+    assert memory.at(lon, lat, "visual", 1, 15) == {"b"}
     memory.touch(tile(15))  # dropped: nothing to bring forward
     assert memory.at(lon, lat, "visual", 1) == {"c"}
     memory.clear()
