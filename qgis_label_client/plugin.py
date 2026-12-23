@@ -390,17 +390,28 @@ class LabelClientPlugin:
         self.dock.coverageRequested.connect(self.check_coverage)
         self.dock.publishRequested.connect(self.publish_local_layers)
         self.dock.trackChanged.connect(self.set_track)
-        self.dock.imageryFootprintsRequested.connect(lambda: self.imagery.show_footprints())
+        purchased = self.imagery.purchased
+        self.dock.imageryFootprintsRequested.connect(lambda: purchased.show_footprints())
         self.dock.imageryStreamRequested.connect(self.imagery.stream_requested)
         self.dock.imageryCacheClearRequested.connect(self.imagery.clear_cache)
-        self.dock.imageryHideSelectedRequested.connect(self.imagery.hide_selected)
-        self.dock.imageryShowSelectedRequested.connect(self.imagery.show_selected)
-        self.dock.imageryShowAllRequested.connect(self.imagery.show_all)
-        self.dock.imageryResetChoicesRequested.connect(self.imagery.reset_choices)
-        self.dock.imageryImageToggled.connect(self.imagery.set_image_shown)
-        self.dock.imageryOrderChanged.connect(self.imagery.set_order)
-        self.dock.imageryRowsSelected.connect(self.imagery.select_footprints)
-        self.dock.imageryZoomRequested.connect(self.imagery.zoom_to_image)
+        self.dock.imageryHideSelectedRequested.connect(purchased.hide_selected)
+        self.dock.imageryShowSelectedRequested.connect(purchased.show_selected)
+        self.dock.imageryShowAllRequested.connect(purchased.show_all)
+        self.dock.imageryResetChoicesRequested.connect(purchased.reset_choices)
+        self.dock.imageryImageToggled.connect(purchased.set_image_shown)
+        self.dock.imageryOrderChanged.connect(purchased.set_order)
+        self.dock.imageryRowsSelected.connect(purchased.select_footprints)
+        self.dock.imageryZoomRequested.connect(purchased.zoom_to_image)
+        # The PlanetScope images people requested: a layer and a list of their own.
+        planetscope = self.imagery.planetscope
+        self.dock.planetscopeFootprintsRequested.connect(lambda: planetscope.show_footprints())
+        self.dock.planetscopeLayerRequested.connect(lambda: planetscope.add_layer())
+        self.dock.planetscopeResetChoicesRequested.connect(planetscope.reset_choices)
+        listed = self.dock.planetscope_view
+        listed.imageToggled.connect(planetscope.set_image_shown)
+        listed.orderChanged.connect(planetscope.set_order)
+        listed.rowsSelected.connect(planetscope.select_footprints)
+        listed.zoomRequested.connect(planetscope.zoom_to_image)
 
     def _restore_settings(self) -> None:
         if self.dock is None:

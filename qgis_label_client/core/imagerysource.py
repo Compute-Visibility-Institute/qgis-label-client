@@ -51,6 +51,104 @@ ROUTE = "cvi-imagery"
 #: Layer custom property marking the combined imagery layer; its value is the rendering.
 MOSAIC_PROPERTY = "cvi/imagery_mosaic"
 
+
+@dataclass(frozen=True)
+class Catalogue:
+    """One of the server's imagery catalogues, and the combined layer drawn from it.
+
+    The server keeps the purchased imagery and the PlanetScope images people requested
+    apart: each has a catalogue of its own, and no search lists the two together. So
+    does the plugin. Each has its own combined layer, its own footprints layer, its own
+    list in the panel and its own choices in the project, and an image of one is never
+    over or under an image of the other: which of the two layers is on top is the layer
+    tree's to say.
+    """
+
+    key: str
+    #: The plugin setting that holds the API path of this catalogue.
+    path_setting: str
+    #: The renderings its combined layer draws.
+    assets: tuple[str, ...]
+    #: What its tile URLs have after the route (:func:`mosaic_url`).
+    tiles: str
+    #: Layer custom properties marking its combined layer (the value is the rendering)
+    #: and its footprints layer. Each catalogue has its own, so a version of the plugin
+    #: that knows only the purchased imagery takes no other layer for one of those.
+    mosaic_property: str
+    footprints_property: str
+    #: Project entries its choices are kept under: images left out, images turned on
+    #: though covered, and the order dragged.
+    hidden_key: str
+    shown_key: str
+    order_key: str
+    #: What its layers are called.
+    layer_title: str
+    footprints_name: str
+    #: The outline colour of its footprints, as QGIS writes one.
+    colour: str
+    #: What its images and its combined layer are called in a sentence.
+    noun: str
+    layer_words: str
+    #: Where the panel lists its images, for a message.
+    list_place: str
+    #: Whether the panel has Show selected images for it: what a message may point to.
+    selection_buttons: bool = True
+
+    def mosaic_name(self, asset: str) -> str:
+        """The name of its combined layer for one rendering."""
+        return f"{self.layer_title} · {SHORT_LABELS.get(asset, ASSET_LABELS.get(asset, asset))}"
+
+
+#: The renderings a combined layer draws, as a layer's name and a row have them.
+SHORT_LABELS = {"visual": "Visual", "nir": "NIR"}
+
+#: The purchased imagery: what the plugin has always streamed.
+PURCHASED = Catalogue(
+    key="purchased",
+    path_setting="imagery_catalog_path",
+    assets=("visual", "nir"),
+    tiles="mosaic",
+    mosaic_property=MOSAIC_PROPERTY,
+    footprints_property="cvi/imagery_footprints",
+    hidden_key="imagery_hidden",
+    shown_key="imagery_shown",
+    order_key="imagery_order",
+    layer_title="CVI imagery",
+    footprints_name="Imagery footprints",
+    colour="255,140,0,255",
+    noun="imagery",
+    layer_words="imagery layer",
+    list_place="Under Images in view in the panel",
+)
+
+#: The PlanetScope images people requested in the web viewer: about 3 m to a pixel, one
+#: small square each, and only a visual image.
+PLANETSCOPE = Catalogue(
+    key="planetscope",
+    path_setting="planetscope_catalog_path",
+    assets=("visual",),
+    tiles="mosaic-planetscope",
+    mosaic_property="cvi/planetscope_mosaic",
+    footprints_property="cvi/planetscope_footprints",
+    hidden_key="planetscope_hidden",
+    shown_key="planetscope_shown",
+    order_key="planetscope_order",
+    layer_title="CVI PlanetScope",
+    footprints_name="PlanetScope footprints",
+    colour="0,160,200,255",
+    noun="PlanetScope",
+    layer_words="PlanetScope layer",
+    list_place="Under Images in view in the panel's PlanetScope section",
+    selection_buttons=False,
+)
+
+#: Every catalogue, in the order their combined layers are stacked when first added:
+#: a later one over an earlier one.
+CATALOGUES = (PURCHASED, PLANETSCOPE)
+
+#: The custom properties that mark a combined layer, of any catalogue.
+MOSAIC_PROPERTIES = tuple(catalogue.mosaic_property for catalogue in CATALOGUES)
+
 #: What :func:`portable` writes in place of the live port and token.
 PORTABLE_PORT = 0
 PORTABLE_TOKEN = "cvi-session"
@@ -298,7 +396,10 @@ def _number(value: Any) -> float | None:
 
 
 def parse_catalog(document: Any) -> tuple[list[CaptureRecord], int | None, int | None]:
-    """Parse one page of ``/v1/imagery/catalog``: ``(records, next_offset, total)``."""
+    """Parse one page of an imagery catalogue: ``(records, next_offset, total)``.
+
+    ``/v1/imagery/catalog`` and ``/v1/imagery/planetscope/catalog`` answer alike.
+    """
     if not isinstance(document, Mapping):
         return [], None, None
     records: list[CaptureRecord] = []
@@ -520,26 +621,32 @@ TILE_SIZE = 256
 _WORLD = 20037508.342789244
 
 _TILE_PATH = re.compile(
-    rf"^/(?P<token>{_TOKEN})/{ROUTE}/mosaic/(?P<asset>{_ASSET})/g(?P<generation>\d{{1,9}})/"
-    r"(?P<z>\d{1,2})/(?P<x>\d{1,8})/(?P<y>\d{1,8})\.png$"
+    rf"^/(?P<token>{_TOKEN})/{ROUTE}/(?P<tiles>mosaic(?:-[a-z]{{1,32}})?)/(?P<asset>{_ASSET})"
+    r"/g(?P<generation>\d{1,9})/(?P<z>\d{1,2})/(?P<x>\d{1,8})/(?P<y>\d{1,8})\.png$"
 )
+_TILES = {catalogue.tiles: catalogue.key for catalogue in CATALOGUES}
 
 
 @dataclass(frozen=True)
 class TileRef:
-    """One XYZ tile of the combined layer, for one rendering."""
+    """One XYZ tile of a combined layer, for one rendering."""
 
     asset: str
     generation: int
     z: int
     x: int
     y: int
+    #: Which catalogue's combined layer it is a tile of (:attr:`Catalogue.key`).
+    catalogue: str = PURCHASED.key
 
 
-def mosaic_url(port: int, token: str, asset: str, generation: int) -> str:
-    """The XYZ URL template of the combined layer for ``asset``."""
+def mosaic_url(
+    port: int, token: str, asset: str, generation: int, catalogue: Catalogue = PURCHASED
+) -> str:
+    """The XYZ URL template of ``catalogue``'s combined layer for ``asset``."""
     return (
-        f"http://{_HOST}:{int(port)}/{token}/{ROUTE}/mosaic/{asset}/g{int(generation)}"
+        f"http://{_HOST}:{int(port)}/{token}/{ROUTE}/{catalogue.tiles}/{asset}"
+        f"/g{int(generation)}"
         "/{z}/{x}/{y}.png"
     )
 
@@ -550,9 +657,10 @@ def parse_tile_path(path: str) -> tuple[str, TileRef] | None:
     if match is None:
         return None
     z, x, y = int(match.group("z")), int(match.group("x")), int(match.group("y"))
-    if z > 24 or x >= 2**z or y >= 2**z:
+    catalogue = _TILES.get(match.group("tiles"))
+    if catalogue is None or z > 24 or x >= 2**z or y >= 2**z:
         return None
-    tile = TileRef(match.group("asset"), int(match.group("generation")), z, x, y)
+    tile = TileRef(match.group("asset"), int(match.group("generation")), z, x, y, catalogue)
     return match.group("token"), tile
 
 
@@ -1035,8 +1143,10 @@ class StackState:
 CoverTest = Callable[[CaptureRecord, Sequence[CaptureRecord]], bool]
 
 
-def _mosaic_assets(record: CaptureRecord) -> frozenset[str]:
-    return frozenset(record.assets).intersection(MOSAIC_ASSETS)
+def _mosaic_assets(
+    record: CaptureRecord, assets: Collection[str] = MOSAIC_ASSETS
+) -> frozenset[str]:
+    return frozenset(record.assets).intersection(assets)
 
 
 def _placeable(record: CaptureRecord) -> bool:
@@ -1100,6 +1210,7 @@ def resolve_stack(
     *,
     unusable: Collection[str] = (),
     ranks: Mapping[str, int] | None = None,
+    assets: Collection[str] = MOSAIC_ASSETS,
 ) -> dict[str, StackState]:
     """Which images the combined layer draws, by capture id.
 
@@ -1113,12 +1224,13 @@ def resolve_stack(
     image has, so it covers it in the Visual layer and in the NIR layer alike.
 
     "Over" is the order drawn: ``ranks`` (:func:`stack_ranks`) when somebody dragged
-    images into an order of their own, else newest on top.
+    images into an order of their own, else newest on top. ``assets`` are the renderings
+    the combined layer draws (:attr:`Catalogue.assets`).
     """
     states: dict[str, StackState] = {}
     over = _Grid()
     for record in sorted(records, key=order_key(ranks), reverse=True):
-        needs = _mosaic_assets(record)
+        needs = _mosaic_assets(record, assets)
         is_covered = False
         if needs and _placeable(record):
             assert record.bounds is not None
@@ -1327,10 +1439,16 @@ class TileUndrawn:
                 self._tiles.move_to_end(tile)
 
     def at(
-        self, lon: float, lat: float, asset: str, generation: int, zoom: int | None = None
+        self,
+        lon: float,
+        lat: float,
+        asset: str,
+        generation: int,
+        zoom: int | None = None,
+        catalogue: str = PURCHASED.key,
     ) -> frozenset[str] | None:
         """The images the tile over a point could not draw, or ``None`` when no tile there
-        is known.
+        is known. ``catalogue`` is the one whose combined layer the tile is of.
 
         Tiles of several zooms may hold the point. The one on the map is the one at the
         zoom the view is drawn from (``zoom``, :func:`zoom_drawn`), whenever it was asked
@@ -1343,7 +1461,7 @@ class TileUndrawn:
         with self._lock:
             for z in range(MOSAIC_MIN_ZOOM, MOSAIC_MAX_ZOOM + 1):
                 x, y = tile_at(lon, lat, z)
-                found = self._tiles.get(TileRef(asset, generation, z, x, y))
+                found = self._tiles.get(TileRef(asset, generation, z, x, y, catalogue))
                 if found is None:
                     continue
                 away = abs(z - zoom) if zoom is not None else 0

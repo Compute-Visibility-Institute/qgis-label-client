@@ -58,14 +58,14 @@ def test_loading_into_an_open_project_reads_its_image_choices(fake_iface, monkey
     this the saved choices are ignored, and then overwritten by the next one made."""
     from qgis.core import QgsProject
 
-    from qgis_label_client import imagerystream
+    from qgis_label_client.core import imagerysource as rules
 
     hidden = "2c8aecc6-d81b-4280-9140-6e23d782a212"
     shown = "3d9bfdd7-e92c-4391-a251-7f34e893b323"
     saved = {
-        imagerystream._HIDDEN_KEY: hidden,
-        imagerystream._SHOWN_KEY: shown,
-        imagerystream._ORDER_KEY: f"{shown},{hidden}",
+        rules.PURCHASED.hidden_key: hidden,
+        rules.PURCHASED.shown_key: shown,
+        rules.PURCHASED.order_key: f"{shown},{hidden}",
     }
     monkeypatch.setattr(
         QgsProject.instance(),
@@ -75,13 +75,15 @@ def test_loading_into_an_open_project_reads_its_image_choices(fake_iface, monkey
     )
     plugin = LabelClientPlugin(fake_iface)
     plugin.initGui()
-    assert plugin.imagery._hidden == {hidden} and plugin.imagery._shown == {shown}
+    assert plugin.imagery.purchased._hidden == {hidden} and plugin.imagery.purchased._shown == {
+        shown
+    }
     # The order dragged too: ignored, it would be erased by the next choice saved.
-    assert plugin.imagery._order == [shown, hidden]
+    assert plugin.imagery.purchased._order == [shown, hidden]
     # A new project starts from what the layer draws by itself.
     plugin._on_project_cleared()
-    assert plugin.imagery._hidden == set() and plugin.imagery._shown == set()
-    assert plugin.imagery._order == []
+    assert plugin.imagery.purchased._hidden == set() and plugin.imagery.purchased._shown == set()
+    assert plugin.imagery.purchased._order == []
     plugin.unload()
 
 

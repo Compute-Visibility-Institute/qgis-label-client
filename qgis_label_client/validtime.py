@@ -43,7 +43,7 @@ from qgis.core import (
 
 from .core.assets import ASSET_KEY_PROPERTY, CAPTURED_AT_PROPERTY
 from .core.fields import DEFAULT_FIELDS, CoreFields
-from .core.imagerysource import MOSAIC_PROPERTY
+from .core.imagerysource import MOSAIC_PROPERTIES
 from .core.validtime import (
     CaptureRef,
     Memory,
@@ -103,8 +103,9 @@ def current_stack(project: QgsProject | None = None) -> RasterStack:
             continue
         if not visible.get(layer.id(), False):
             continue
-        if layer.customProperty(MOSAIC_PROPERTY, ""):
-            # The combined layer: the date is that of the image drawn under the view.
+        if any(layer.customProperty(name, "") for name in MOSAIC_PROPERTIES):
+            # A combined layer, of the purchased imagery or of the PlanetScope images:
+            # the date is that of the image it draws under the view.
             resolver = _mosaic_resolver
             found = resolver(layer) if resolver is not None else None
             if found is not None:
