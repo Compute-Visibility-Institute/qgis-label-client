@@ -214,6 +214,24 @@ def test_returning_before_connect_refreshes_the_saved_selected_track(plugin, com
         assert headers.get("X-Track", "") == track
 
 
+@pytest.mark.parametrize(
+    ("completion", "signed_in"), [("_store_credential", True), ("_on_refreshed", False)]
+)
+def test_the_imagery_stream_is_told_a_sign_in_from_a_renewal(
+    plugin, monkeypatch, completion, signed_in
+):
+    """A sign-in to the account already signed in reuses every credential id, as a renewal
+    does. Untold, the stream would take it for one, and keep leaving out the images the
+    last sign-in was refused."""
+    plugin._store_credential(_credential(int(time.time()) + HOUR))
+    told: list[bool] = []
+    monkeypatch.setattr(
+        plugin.imagery, "update_identity", lambda *, signed_in=False: told.append(signed_in)
+    )
+    getattr(plugin, completion)(_credential(int(time.time()) + 2 * HOUR))
+    assert told and (True in told) is signed_in
+
+
 def test_a_sign_in_that_could_not_store_a_renewal_token_says_so_immediately(
     plugin, fake_iface, monkeypatch
 ):

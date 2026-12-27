@@ -962,10 +962,12 @@ class LabelClientPlugin:
         log_warning("A request was refused with 401; renewing the Google sign-in.")
         self._refresh_credential(quiet=True)
 
-    def _refresh_auth_label(self) -> None:
+    def _refresh_auth_label(self, *, signed_in: bool = False) -> None:
         # Every change of sign-in passes through here, so the imagery stream learns of it
         # here: a new account drops the old grants, a renewal reconnects failed layers.
-        self.imagery.update_identity()
+        # ``signed_in`` after a sign-in somebody made: one to the account already signed
+        # in reuses every credential id, and the stream could not tell it from a renewal.
+        self.imagery.update_identity(signed_in=signed_in)
         self.startup.update_status()
         if self.dock is None:
             return
@@ -1390,7 +1392,7 @@ class LabelClientPlugin:
         self.settings.set("signed_out_connection", "")
         self.settings.set_oauth_session(credential.email, credential.expires_at)
         self._advance_session()
-        self._refresh_auth_label()
+        self._refresh_auth_label(signed_in=True)
         self._arm_refresh_timer()
         self._refresh_access()
 

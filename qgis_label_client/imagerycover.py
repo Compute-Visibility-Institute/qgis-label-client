@@ -23,10 +23,17 @@ a tile. An outline traced from the pixels has no long edges and loses nothing.
 
 No band is taken off along an edge where the bow cannot matter: where another outline in
 the question has the very same edge, corner for corner. The same two corners on the same
-grid are joined by the same line of pixels, so two tiles of one delivery leave nothing
-open along the edge they share, and an image retaken over the same area, outline for
-outline, is covered by the newer one. Only a pixel outline's edge counts for this: the
-side of a box is not where its pixels end.
+grid are joined by the same line of pixels. So two tiles of one delivery, one on either
+side of the edge they share, leave nothing open along it; and an image retaken over the
+same area, outline for outline, is covered by the newer one. Only a pixel outline's edge
+counts for this: the side of a box is not where its pixels end. And two covers on the
+same side of an edge -- two retakes with one outline, both drawn -- do not count for each
+other: both end at that one line of pixels, wherever it runs, and an image with another
+outline under them may reach past it. One outline may have an edge from both sides
+itself, where two of its parts meet: that edge is closed, for it and for any other cover.
+An outline stored with a ring that crosses itself has no side to go by: its long edges
+close nothing for another cover, and no cover closes them. Only the image's own outline
+does, where it has the very same edge.
 
 HOW
 
@@ -48,7 +55,6 @@ again only about the images it changes. One :class:`CoverCheck` serves one catal
 from __future__ import annotations
 
 import math
-from collections import Counter
 from collections.abc import Sequence
 from itertools import pairwise
 
@@ -63,6 +69,17 @@ from .log import log_warning
 SWEEP_LIMIT = 20_000
 
 
+def _parts(geometry: QgsGeometry) -> list[QgsGeometry]:
+    return geometry.asGeometryCollection() if geometry.isMultipart() else [geometry]
+
+
+def _crosses_itself(geometry: QgsGeometry | None) -> bool:
+    """Whether a part of the geometry is not valid as stored, and so has to be mended."""
+    if geometry is None or geometry.isNull() or geometry.isEmpty():
+        return False
+    return any(not part.isGeosValid() for part in _parts(geometry))
+
+
 def _polygonal(geometry: QgsGeometry | None) -> QgsGeometry | None:
     """A valid polygonal geometry, repaired if need be, or ``None``.
 
@@ -73,7 +90,7 @@ def _polygonal(geometry: QgsGeometry | None) -> QgsGeometry | None:
     if geometry is None or geometry.isNull() or geometry.isEmpty():
         return None
     pieces: list[QgsGeometry] = []
-    for part in geometry.asGeometryCollection() if geometry.isMultipart() else [geometry]:
+    for part in _parts(geometry):
         if not part.isGeosValid():
             part = part.makeValid()
             if part.isNull() or part.isEmpty():
@@ -111,9 +128,19 @@ def _ring(points: Sequence[tuple[float, float]]) -> QgsGeometry:
 #: An edge, whichever way round its ring walks it: its two corners to about a centimetre.
 EdgeKey = tuple[tuple[float, float], tuple[float, float]]
 
+#: A cover's long edge: its two corners as stored, how far it may lie from the pixels' own
+#: edge, and the sides of it the image is on: whether on the left, read from its key's
+#: first corner to the second. Both, where two parts of the outline meet along the edge;
+#: none, where the outline as stored does not say (:func:`_crosses_itself`).
+LongEdge = tuple[tuple[float, float], tuple[float, float], float, frozenset[bool]]
+
+
+def _corner(point: tuple[float, float]) -> tuple[float, float]:
+    return round(point[0], 7), round(point[1], 7)
+
 
 def _edge_key(a: tuple[float, float], b: tuple[float, float]) -> EdgeKey:
-    first, second = sorted(((round(a[0], 7), round(a[1], 7)), (round(b[0], 7), round(b[1], 7))))
+    first, second = sorted((_corner(a), _corner(b)))
     return first, second
 
 
@@ -123,8 +150,11 @@ class CoverCheck:
     def __init__(self, sweep_limit: int = SWEEP_LIMIT) -> None:
         self._sweep_limit = sweep_limit
         self._outlines: dict[str, QgsGeometry | None] = {}
+        #: The covers stored with a ring that crosses itself: mended to be worked with,
+        #: but which way round such a ring is walked says nothing of its edges' sides.
+        self._mended: set[str] = set()
         #: Each cover's long edges, with how far each may lie from the pixels' own.
-        self._long: dict[str, dict[EdgeKey, tuple]] = {}
+        self._long: dict[str, dict[EdgeKey, LongEdge]] = {}
         #: Where a cover is sure to have pixels, and that area's rings: by cover and by
         #: which of its long edges have their band taken off.
         self._sure: dict[tuple[str, frozenset], tuple[QgsGeometry | None, tuple] | None] = {}
@@ -149,15 +179,38 @@ class CoverCheck:
         if record.capture_id not in self._outlines:
             geometry = None
             if record.outline and record.footprint_wkt:
-                geometry = _polygonal(QgsGeometry.fromWkt(record.footprint_wkt))
+                stored = QgsGeometry.fromWkt(record.footprint_wkt)
+                if _crosses_itself(stored):
+                    self._mended.add(record.capture_id)
+                geometry = _polygonal(stored)
             self._outlines[record.capture_id] = geometry
         return self._outlines[record.capture_id]
 
-    def _long_edges(self, record: CaptureRecord) -> dict[EdgeKey, tuple]:
+    def _long_edges(self, record: CaptureRecord) -> dict[EdgeKey, LongEdge]:
         if record.capture_id not in self._long:
-            self._long[record.capture_id] = {
-                _edge_key(a, b): (a, b, drift) for a, b, drift in rules.drifting_edges(record.shape)
-            }
+            self._outline(record)
+            # A ring that crosses itself is walked one way round one lobe and the other
+            # way round the next: no one answer for the ring gives its edges' sides.
+            sided = record.capture_id not in self._mended
+            found: dict[EdgeKey, LongEdge] = {}
+            for polygon in record.polygons:
+                for position, ring in enumerate(polygon):
+                    # The image is on the left of its outer ring walked anticlockwise,
+                    # and of a hole walked clockwise.
+                    left = rules.anticlockwise(ring) == (position == 0)
+                    for a, b, drift in rules.drifting_edges((ring,)):
+                        key = _edge_key(a, b)
+                        sides = (
+                            frozenset({left == (key[0] == _corner(a))}) if sided else frozenset()
+                        )
+                        before = found.get(key)
+                        if before is not None:
+                            # Two parts of the outline have this edge: from either
+                            # side, where they meet along it.
+                            sides |= before[3]
+                            drift = max(drift, before[2])
+                        found[key] = (a, b, drift, sides)
+            self._long[record.capture_id] = found
         return self._long[record.capture_id]
 
     def _pixels(
@@ -188,7 +241,7 @@ class CoverCheck:
         edges = self._long_edges(record)
         bands = []
         for edge in banded:
-            a, b, drift = edges[edge]
+            a, b, drift, _sides = edges[edge]
             x, y = rules.tolerance_at((a[1] + b[1]) / 2, drift)
             bands.append(_ring(rules.swept_box(a, b, x, y)))
         band = QgsGeometry.unaryUnion(bands)
@@ -207,21 +260,33 @@ class CoverCheck:
     ) -> list[tuple[QgsGeometry | None, tuple] | None]:
         """Where each cover is sure to have pixels, in this question.
 
-        No band is taken off along a long edge that another outline here -- a cover's,
-        or the image's own -- has too, corner for corner: the same corners on the same
-        grid are joined by the same line of pixels, so nothing opens along it.
+        No band is taken off along a long edge that the image's own outline has too,
+        corner for corner, or that a cover has from the other side: the same corners on
+        the same grid are joined by the same line of pixels, so nothing opens along it.
+        That cover may be another one, or this one itself, where two of its parts meet
+        along the edge. A cover on the same side of the edge closes nothing: it ends at
+        that line too.
         """
         long_edges = [self._long_edges(cover) for cover in covers]
         if not any(long_edges):
             return [self._pixels(cover, frozenset()) for cover in covers]
-        times = Counter(edge for edges in long_edges for edge in edges)
+        sides = {
+            (edge, side)
+            for edges in long_edges
+            for edge, found in edges.items()
+            for side in found[3]
+        }
         own: set[EdgeKey] = set()
         if image.outline:
             own = {_edge_key(a, b) for ring in image.shape for a, b in pairwise(ring)}
         return [
             self._pixels(
                 cover,
-                frozenset(edge for edge in edges if times[edge] == 1 and edge not in own),
+                frozenset(
+                    edge
+                    for edge, found in edges.items()
+                    if edge not in own and not any((edge, not side) in sides for side in found[3])
+                ),
             )
             for cover, edges in zip(covers, long_edges, strict=True)
         ]

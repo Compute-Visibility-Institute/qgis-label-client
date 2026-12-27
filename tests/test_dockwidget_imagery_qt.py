@@ -2,14 +2,15 @@
 
 The stub list in ``test_dockwidget_imagery.py`` only holds rows; what Qt itself does --
 what a click on a tick box selects, which changes it reports and when, whether a moved
-row keeps its tick, which rows get a tick box -- needs Qt. So does the outline of a
-rotated map view. Run inside the QGIS Python environment (see the README's Testing
-section); skipped elsewhere. The QGIS application has no window system
+row keeps its tick, which rows get a tick box -- needs Qt. So do the outline of a
+rotated map view, and the zoom a view's tiles come from. Run inside the QGIS Python
+environment (see the README's Testing section); skipped elsewhere. The QGIS application has no window system
 (``conftest.qgis_app``).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -498,3 +499,83 @@ def test_the_view_of_a_rotated_map_is_its_own_outline_not_its_box(qgis_app):
     corner = capture(2, OLD, (west, north - 0.1 * height, west + 0.1 * width, north))
     assert imagerylist.in_view([corner], box) == [corner]
     assert imagerylist.in_view([corner], box, ring) == [corner]
+
+
+# --- the zoom the view's tiles come from ---------------------------------------------------
+
+
+def _streaming_at(crs: str, resolution: float, dense: float):
+    """The imagery controller of a plugin whose map, in ``crs``, shows 112°E 41°N at
+    ``resolution`` Web Mercator metres to a point of the screen, ``dense`` pixels to a
+    point."""
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsMapSettings,
+        QgsPointXY,
+        QgsProject,
+        QgsRectangle,
+    )
+    from qgis.PyQt.QtCore import QSize
+
+    from qgis_label_client import imagerystream
+
+    project = QgsProject.instance()
+    mercator = QgsCoordinateReferenceSystem("EPSG:3857")
+    shown = QgsCoordinateReferenceSystem(crs)
+    middle = QgsCoordinateTransform(
+        QgsCoordinateReferenceSystem("EPSG:4326"), mercator, project
+    ).transform(QgsPointXY(112.0, 41.0))
+    to_map = QgsCoordinateTransform(mercator, shown, project)
+    # The map's own units to a Web Mercator metre, east-west, where the view is.
+    west = to_map.transform(QgsPointXY(middle.x() - 500.0, middle.y()))
+    east = to_map.transform(QgsPointXY(middle.x() + 500.0, middle.y()))
+    units = math.hypot(east.x() - west.x(), east.y() - west.y()) / 1000.0 * resolution
+    centre = to_map.transform(middle)
+    settings = QgsMapSettings()
+    settings.setDestinationCrs(shown)
+    settings.setOutputSize(QSize(800, 600))
+    settings.setDevicePixelRatio(dense)
+    settings.setExtent(
+        QgsRectangle(
+            centre.x() - 400 * units,
+            centre.y() - 300 * units,
+            centre.x() + 400 * units,
+            centre.y() + 300 * units,
+        )
+    )
+    canvas = SimpleNamespace(
+        mapSettings=lambda: settings, center=lambda: settings.visibleExtent().center()
+    )
+    plugin = SimpleNamespace(iface=SimpleNamespace(mapCanvas=lambda: canvas))
+    return imagerystream.ImageryStreaming(plugin)
+
+
+@pytest.mark.parametrize(
+    ("crs", "part", "dense", "zoom"),
+    [
+        # In the layer's own projection the zoom changes at three quarters of a zoom's
+        # resolution; on a dense screen the tiles are one zoom finer.
+        ("EPSG:3857", 1.00, 1.0, 14),
+        ("EPSG:3857", 0.76, 1.0, 14),
+        ("EPSG:3857", 0.74, 1.0, 15),
+        ("EPSG:3857", 0.76, 2.0, 15),
+        ("EPSG:3857", 0.74, 2.0, 16),
+        # In another projection QGIS asks the layer for less, and changes at two thirds.
+        ("EPSG:4326", 0.74, 1.0, 14),
+        ("EPSG:4326", 0.68, 1.0, 14),
+        ("EPSG:4326", 0.65, 1.0, 15),
+        ("EPSG:4326", 0.65, 2.0, 16),
+        ("EPSG:32649", 0.68, 1.0, 14),
+        ("EPSG:32649", 0.65, 1.0, 15),
+        ("EPSG:32649", 0.68, 2.0, 15),
+    ],
+)
+def test_the_zoom_of_a_view_is_the_one_qgis_draws_it_from(qgis_app, crs, part, dense, zoom):
+    """Each zoom here is the one QGIS 3.44.13 asked an XYZ layer's server for in such a
+    view, at ``part`` of zoom 14's resolution: seen once by hand, on a server of its own,
+    since no test here goes over a network. This holds the plugin's reckoning to it."""
+    from qgis_label_client.core import imagerysource as rules
+
+    streaming = _streaming_at(crs, rules.zoom_resolution(14) * part, dense)
+    assert streaming._view_zoom() == zoom
