@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Changed
+
+- **PlanetScope images are drawn in the imagery layer and listed with the purchased
+  imagery.** The **PlanetScope · 3 m** section of the panel is gone, with its layer,
+  its footprints layer and its second list. The *CVI imagery* layer now draws both
+  kinds of image in one order, **Images in view** lists both, and **Hide selected
+  images**, **Show selected images**, **Show all images** and **Reset to defaults**
+  apply to both. *Imagery footprints* outlines purchased images in orange and
+  PlanetScope images in blue. The server is unchanged: it still keeps two catalogues,
+  and the plugin reads both.
+  - **A PlanetScope image starts off**, as in the web viewer: it is not drawn or
+    downloaded until its row is ticked, and says *Off until ticked*. Coarser than the
+    purchased imagery and mostly newer, it would otherwise lie over the sharper image
+    wherever a square was requested. Ticked, it takes its place by date, newest on top,
+    and can be dragged like any other image. **Show all images** turns these on too.
+  - A label drawn over the imagery layer takes the date of the image on top at the
+    middle of the view, of either kind.
+  - If the PlanetScope catalogue cannot be read, the purchased imagery is shown all the
+    same and a warning says so.
+  - **A project saved with 0.6.0** loses its *CVI PlanetScope · Visual* and *PlanetScope
+    footprints* layers when it opens; a message names them. An image ticked in the old
+    PlanetScope list although newer ones covered it stays ticked. The others start off,
+    and an order dragged in that list is not kept.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

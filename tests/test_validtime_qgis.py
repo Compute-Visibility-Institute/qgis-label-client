@@ -138,18 +138,18 @@ def test_an_unparseable_stamp_is_ignored_rather_than_raised() -> None:
     assert current_stack(project).top_dated().captured_at == APRIL
 
 
-def test_a_combined_layer_of_either_catalogue_is_asked_which_image_it_draws(monkeypatch) -> None:
-    """One layer draws many images, each with its own date: the stream says which one is
-    under the view, for the purchased imagery's layer and for the PlanetScope layer."""
+def test_the_combined_layer_is_asked_which_image_it_draws(monkeypatch) -> None:
+    """One layer draws many images, purchased and PlanetScope, each with its own date:
+    the stream says which one is under the view."""
     from qgis_label_client import validtime
-    from qgis_label_client.core.imagerysource import PLANETSCOPE, PURCHASED
+    from qgis_label_client.core.imagerysource import LEGACY_LAYER_PROPERTIES, MOSAIC_PROPERTY
     from qgis_label_client.core.validtime import CaptureRef
 
-    planet = FakeLayer("planet", "CVI PlanetScope · Visual")
-    planet.properties[PLANETSCOPE.mosaic_property] = "visual"
-    purchased = FakeLayer("purchased", "CVI imagery · Visual")
-    purchased.properties[PURCHASED.mosaic_property] = "visual"
-    dates = {"planet": OCTOBER, "purchased": APRIL}
+    nir = FakeLayer("nir", "CVI imagery · NIR")
+    nir.properties[MOSAIC_PROPERTY] = "nir"
+    visual = FakeLayer("visual", "CVI imagery · Visual")
+    visual.properties[MOSAIC_PROPERTY] = "visual"
+    dates = {"nir": OCTOBER, "visual": APRIL}
     asked: list[str] = []
 
     def resolver(layer):
@@ -158,22 +158,30 @@ def test_a_combined_layer_of_either_catalogue_is_asked_which_image_it_draws(monk
             layer_id=layer.id(),
             layer_name=layer.name(),
             captured_at=dates[layer.id()],
-            capture_id=f"{layer.id()}:visual",
+            capture_id=f"{layer.id()}:{layer.properties[MOSAIC_PROPERTY]}",
         )
 
     monkeypatch.setattr(validtime, "_mosaic_resolver", resolver)
-    # The PlanetScope layer on top: a label drawn over it gets its image's date.
-    stack = current_stack(FakeProject([FakeNode(planet), FakeNode(purchased)]))
-    assert asked == ["planet", "purchased"]
+    # The higher layer of the two: a label drawn over it gets its image's date.
+    stack = current_stack(FakeProject([FakeNode(nir), FakeNode(visual)]))
+    assert asked == ["nir", "visual"]
     assert stack.top_dated().captured_at == OCTOBER
     # Unchecked, it does not vote, and is not asked.
     asked.clear()
-    stack = current_stack(FakeProject([FakeNode(planet, visible=False), FakeNode(purchased)]))
-    assert asked == ["purchased"]
+    stack = current_stack(FakeProject([FakeNode(nir, visible=False), FakeNode(visual)]))
+    assert asked == ["visual"]
+    assert stack.top_dated().captured_at == APRIL
+    # The layer version 0.6.0 drew the PlanetScope images in is no combined layer now:
+    # it is not asked, and carries no date, until it is removed.
+    asked.clear()
+    old = FakeLayer("old", "CVI PlanetScope · Visual")
+    old.properties[LEGACY_LAYER_PROPERTIES[0]] = "visual"
+    stack = current_stack(FakeProject([FakeNode(old), FakeNode(visual)]))
+    assert asked == ["visual"]
     assert stack.top_dated().captured_at == APRIL
     # With the plugin's stream gone the layer has no image to name, and carries no date.
     monkeypatch.setattr(validtime, "_mosaic_resolver", None)
-    assert current_stack(FakeProject([FakeNode(planet)])).layers == ()
+    assert current_stack(FakeProject([FakeNode(visual)])).layers == ()
 
 
 def test_an_empty_project_is_not_an_error() -> None:

@@ -231,8 +231,9 @@ def test_a_double_click_asks_to_zoom_to_that_image():
     assert events == [("zoom", "bottom")]
 
 
-def test_the_list_and_reset_reach_the_imagery_controller(fake_iface, monkeypatch):
-    """Each section's list and buttons reach the stack of its own catalogue."""
+def test_the_list_and_the_buttons_reach_the_one_stack(fake_iface, monkeypatch):
+    """One section, one list: every button and every row reaches the one stack, which
+    draws the purchased imagery and the PlanetScope images alike."""
     from qgis_label_client.imagerystream import ImageryStack
     from qgis_label_client.plugin import LabelClientPlugin
 
@@ -244,65 +245,53 @@ def test_the_list_and_reset_reach_the_imagery_controller(fake_iface, monkeypatch
         "select_footprints",
         "zoom_to_image",
         "show_footprints",
-        "add_layer",
+        "show_all",
+        "hide_selected",
+        "show_selected",
     ):
         monkeypatch.setattr(
-            ImageryStack,
-            name,
-            lambda self, *args, name=name: calls.append((self.catalogue.key, name, *args)),
+            ImageryStack, name, lambda self, *args, name=name: calls.append((self, name, *args))
         )
     plugin = LabelClientPlugin(fake_iface)
     plugin.initGui()
     try:
-        dock = plugin.dock
+        dock, stack = plugin.dock, plugin.imagery.stack
+        dock.imageryFootprintsRequested.emit()
+        dock.imageryHideSelectedRequested.emit()
+        dock.imageryShowSelectedRequested.emit()
+        dock.imageryShowAllRequested.emit()
         dock.imageryResetChoicesRequested.emit()
-        dock.imageryImageToggled.emit("top", False)
+        dock.imageryImageToggled.emit("square", True)
         dock.imageryOrderChanged.emit(["bottom", "top"])
         dock.imageryRowsSelected.emit(["top"], ["top", "bottom"])
-        purchased, calls[:] = list(calls), []
-        # The PlanetScope section: its buttons, and what is done to its own list.
-        dock.planetscopeFootprintsRequested.emit()
-        dock.planetscopeLayerRequested.emit()
-        dock.planetscopeResetChoicesRequested.emit()
-        listed = dock.planetscope_view
-        listed.imageToggled.emit("square", True)
-        listed.orderChanged.emit(["older", "square"])
-        listed.rowsSelected.emit(["square"], ["square", "older"])
-        listed.zoomRequested.emit("square")
+        dock.imageryZoomRequested.emit("square")
     finally:
         plugin.unload()
-    assert purchased == [
-        ("purchased", "reset_choices"),
-        ("purchased", "set_image_shown", "top", False),
-        ("purchased", "set_order", ["bottom", "top"]),
-        ("purchased", "select_footprints", ["top"], ["top", "bottom"]),
-    ]
     assert calls == [
-        ("planetscope", "show_footprints"),
-        ("planetscope", "add_layer"),
-        ("planetscope", "reset_choices"),
-        ("planetscope", "set_image_shown", "square", True),
-        ("planetscope", "set_order", ["older", "square"]),
-        ("planetscope", "select_footprints", ["square"], ["square", "older"]),
-        ("planetscope", "zoom_to_image", "square"),
+        (stack, "show_footprints"),
+        (stack, "hide_selected"),
+        (stack, "show_selected"),
+        (stack, "show_all"),
+        (stack, "reset_choices"),
+        (stack, "set_image_shown", "square", True),
+        (stack, "set_order", ["bottom", "top"]),
+        (stack, "select_footprints", ["top"], ["top", "bottom"]),
+        (stack, "zoom_to_image", "square"),
     ]
 
 
-def test_each_catalogue_has_its_own_list_in_the_panel():
-    """Rows sent for the PlanetScope images go to their list, and leave the other alone."""
+def test_the_panel_has_one_imagery_section_and_one_list():
+    """No section, list or button of the PlanetScope images' own: their rows are rows of
+    the one list, ticked and reported like any other."""
     dock, events = _dock()
-    planet = [_row("square"), _row("older")]
-    dock.set_imagery_rows(planet, "2 image(s) in view, top first.", catalogue="planetscope")
-    assert dock.imagery_row_ids() == ["top", "middle", "bottom"]
-    assert dock.imagery_row_ids("planetscope") == ["square", "older"]
-    assert dock.images_in_view("planetscope") is dock.planetscope_view
-    assert dock.images_in_view() is dock.imagery_view
-    # A tick in the PlanetScope list is that list's to report, not the purchased one's.
-    ticked: list = []
-    dock.planetscope_view.imageToggled.connect(lambda *args: ticked.append(args))
-    item = dock.planetscope_list.item(1)
-    item.setCheckState(Qt.CheckState.Unchecked)
-    dock.planetscope_view._row_changed(item)
-    dock.planetscope_view._report_ticks()
-    assert ticked == [("older", False)]
-    assert events == []
+    assert not [name for name in vars(dock) if "planetscope" in name.lower()]
+    assert not [name for name in dir(type(dock)) if "planetscope" in name.lower()]
+    square = _row("square", ticked=False, state="starts-off")
+    dock.set_imagery_rows([*ROWS, square], "4 image(s) in view, top first.")
+    assert dock.imagery_row_ids() == ["top", "middle", "bottom", "square"]
+    item = dock.imagery_list.item(3)
+    assert item.checkState() == Qt.CheckState.Unchecked
+    item.setCheckState(Qt.CheckState.Checked)
+    dock.imagery_view._row_changed(item)
+    dock.imagery_view._report_ticks()
+    assert events == [("toggled", "square", True)]

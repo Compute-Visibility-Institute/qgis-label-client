@@ -36,8 +36,8 @@ about=Connects QGIS to a labeling platform that serves OGC API - Features (Parts
       wholly under newer ones left out until turned on; a list of the images in view to
       tick them on or off and drag them into order; footprints of every capture; and an
       on-disk cache capped at 1 GB that is emptied on sign-out;
-    * shows the PlanetScope images requested in the web viewer the same way, with a
-      combined layer, footprints and a list of their own.
+    * shows the PlanetScope images requested in the web viewer in the same layer,
+      footprints and list, each off until it is ticked.
     .
     Licensed under GPL v2 or later, as required for QGIS plugins. Account credentials stay
     in the QGIS authentication database. The backend URL is configurable.

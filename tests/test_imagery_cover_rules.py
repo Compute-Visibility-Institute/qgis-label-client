@@ -8,9 +8,10 @@ these tests are about who may cover whom, in which order, and what somebody chos
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import pytest
-from cover_helpers import MID, NEW, OLD, boxes_cover, capture
+from cover_helpers import MID, NEW, OLD, boxes_cover, capture, feature
 
 from qgis_label_client.core import imagerysource as rules
 
@@ -334,3 +335,39 @@ def test_the_tolerance_is_a_quarter_metre_and_its_box_sweeps_along_an_edge():
     assert sorted(set(flat)) == [(-0.1, -0.1), (-0.1, 0.1), (1.1, -0.1), (1.1, 0.1)]
     slanted = rules.swept_box((0.0, 0.0), (1.0, 1.0), 0.1, 0.1)
     assert len(set(slanted)) == 6 and slanted[0] == slanted[-1]
+
+
+# --- two catalogues in one stack ---------------------------------------------------------
+
+
+def test_a_record_remembers_which_catalogue_listed_it():
+    document = {"features": [feature(1, NEW, (-30.0, 10.0, -29.9, 10.1))]}
+    (bought,), _next, _total = rules.parse_catalog(document)
+    (square,), _next, _total = rules.parse_catalog(document, rules.PLANETSCOPE.key)
+    assert (bought.source, bought.starts_off) == ("purchased", False)
+    assert (square.source, square.starts_off) == ("planetscope", True)
+    assert bought.catalogue is rules.PURCHASED and square.catalogue is rules.PLANETSCOPE
+    # A source nobody knows is drawn as the purchased imagery is.
+    assert replace(bought, source="another").catalogue is rules.PURCHASED
+
+
+def test_a_planetscope_image_is_off_until_somebody_chooses():
+    """In one stack with the purchased imagery: off by itself, wherever it lies, and on
+    once ticked, when it takes its place by date and covers like any other."""
+    box = (-30.0, 10.0, -29.9, 10.1)
+    bought = capture(1, OLD, box)
+    square = capture(2, NEW, box, gsd=3.0, assets=("visual",), source="planetscope")
+    states = rules.resolve_stack([bought, square], {}, boxes_cover)
+    assert states[square.capture_id] == rules.StackState(False, False, starts_off=True)
+    # Off, it covers nothing: the purchased image under it is drawn.
+    assert states[bought.capture_id] == rules.StackState(True, False)
+    assert states[square.capture_id].by_itself is False and states[bought.capture_id].by_itself
+    # Ticked, it is drawn, on top as the newer image. It has no NIR image, so it does
+    # not cover an image that has one: that one is still drawn in the NIR layer.
+    states = rules.resolve_stack([bought, square], {square.capture_id: True}, boxes_cover)
+    assert states[square.capture_id].shown and states[bought.capture_id].shown
+    assert rules.stack_order([bought, square])[0] is square
+    # Under a visual-only image it does cover, once ticked.
+    lone = capture(3, OLD, box, assets=("visual",))
+    states = rules.resolve_stack([lone, square], {square.capture_id: True}, boxes_cover)
+    assert states[lone.capture_id] == rules.StackState(False, True)

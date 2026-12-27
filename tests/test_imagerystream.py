@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import zipfile
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from cover_helpers import NEW, OLD, boxes_cover, capture, feature, tile_at
@@ -25,16 +26,8 @@ from qgis_label_client.core.streaming import (
 )
 
 REF = AssetRef("2c8aecc6-d81b-4280-9140-6e23d782a212", "visual")
-
-
-def of_purchased(found, otherwise=None):
-    """A stand-in for ``footprints_layer`` or ``mosaic_layers``: a project that has that
-    layer for the purchased imagery and none for the PlanetScope images."""
-
-    def answer(_project=None, catalogue=rules.PURCHASED):
-        return found if catalogue is rules.PURCHASED else otherwise
-
-    return answer
+#: Where the PlanetScope images' catalogue is read from, unless a setting says otherwise.
+PLANETSCOPE_PATH = "v1/imagery/planetscope/catalog"
 
 
 @pytest.fixture
@@ -173,6 +166,8 @@ class FakeProject:
     def __init__(self) -> None:
         self.entries: dict = {}
         self.root = FakeRoot()
+        #: The ids of the layers removed from it.
+        self.removed: list[str] = []
 
     def readEntry(self, scope, key, default=""):  # noqa: N802
         return self.entries.get((scope, key), default), (scope, key) in self.entries
@@ -192,6 +187,15 @@ class FakeProject:
 
     def addMapLayer(self, layer, _add_to_legend=True):  # noqa: N802
         return layer
+
+    def removeEntry(self, scope, key):  # noqa: N802
+        return self.entries.pop((scope, key), None) is not None
+
+    def removeMapLayer(self, layer_id):  # noqa: N802
+        self.removed.append(layer_id)
+
+    def removeMapLayers(self, layer_ids):  # noqa: N802
+        self.removed.extend(layer_ids)
 
 
 #: An older image from a lone GeoTIFF, wholly under a newer image's pixel outline.
@@ -242,8 +246,8 @@ def combined(monkeypatch):
 
     monkeypatch.setattr(imagerystream.imagerymosaic, "render", render)
     monkeypatch.setattr(imagerystream.imagerymosaic, "empty_tile", lambda: b"EMPTY")
-    instance.purchased._records = (COVERED, COVER)
-    instance.purchased._rebuild_index()
+    instance.stack._records = (COVERED, COVER)
+    instance.stack._rebuild_index()
     return SimpleNamespace(
         streaming=instance,
         read=read,
@@ -270,99 +274,95 @@ def _draw_tiles(streaming) -> None:
     for lon in (-29.999, -29.95, -29.901):
         for lat in (10.001, 10.05, 10.099):
             z, x, y = tile_at(lon, lat)
-            streaming._render_tile(
-                rules.TileRef("visual", streaming.purchased._generation, z, x, y)
-            )
+            streaming._render_tile(rules.TileRef("visual", streaming.stack._generation, z, x, y))
 
 
 def test_a_covered_image_is_never_fetched_while_off(combined):
     _draw_tiles(combined.streaming)
     assert COVER.capture_id in combined.read
     assert COVERED.capture_id not in combined.read
-    assert combined.streaming.purchased._covered == {COVERED.capture_id}
+    assert combined.streaming.stack._covered == {COVERED.capture_id}
     # Its outline is drawn grey, like an image somebody left out.
-    assert COVERED.capture_id in combined.streaming.purchased._index.hidden
+    assert COVERED.capture_id in combined.streaming.stack._index.hidden
 
 
 def test_turning_a_covered_image_on_fetches_it(combined):
-    combined.streaming.purchased.show_images([COVERED.capture_id])
+    combined.streaming.stack.show_images([COVERED.capture_id])
     _draw_tiles(combined.streaming)
     assert COVERED.capture_id in combined.read
     assert "under newer images" in combined.messages[-1]
-    assert combined.streaming.purchased._covered == frozenset()
+    assert combined.streaming.stack._covered == frozenset()
 
 
 def test_show_all_fetches_covered_images_too(combined):
-    combined.streaming.purchased.show_all()
+    combined.streaming.stack.show_all()
     _draw_tiles(combined.streaming)
     assert COVERED.capture_id in combined.read
     assert "1 image(s) under newer images" in combined.messages[-1]
 
 
 def test_hiding_the_cover_brings_back_what_it_covered(combined):
-    combined.streaming.purchased.hide_images([COVER.capture_id])
+    combined.streaming.stack.hide_images([COVER.capture_id])
     _draw_tiles(combined.streaming)
     assert combined.read and set(combined.read) == {COVERED.capture_id}
 
 
 def test_a_choice_survives_a_new_catalog_and_a_reopened_project(combined):
     streaming = combined.streaming
-    streaming.purchased.show_images([COVERED.capture_id])
+    streaming.stack.show_images([COVERED.capture_id])
     # The catalog is read again, as on Connect: new records, the same images.
-    streaming.purchased._records = (
+    streaming.stack._records = (
         capture(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False),
         COVER,
     )
-    streaming.purchased._rebuild_index()
-    assert COVERED.capture_id not in streaming.purchased._index.hidden
+    streaming.stack._rebuild_index()
+    assert COVERED.capture_id not in streaming.stack._index.hidden
     # The project is saved and opened again in another session.
     again = imagerystream.ImageryStreaming(combined.plugin)
     again._cover_factory = lambda: boxes_cover
-    again.purchased._records = (COVERED, COVER)
-    again.purchased._load_choices()
-    assert COVERED.capture_id not in again.purchased._index.hidden
+    again.stack._records = (COVERED, COVER)
+    again.stack._load_choices()
+    assert COVERED.capture_id not in again.stack._index.hidden
     # Turned off again, it is as it was before anybody chose: off while the newer image
     # covers it, and back once nothing does.
-    again.purchased.hide_images([COVERED.capture_id])
-    assert again.purchased._hidden == set() and again.purchased._shown == set()
-    assert again.purchased._covered == {COVERED.capture_id}
-    again.purchased._records = (COVERED,)
-    again.purchased._rebuild_index()
-    assert COVERED.capture_id not in again.purchased._index.hidden
+    again.stack.hide_images([COVERED.capture_id])
+    assert again.stack._hidden == set() and again.stack._shown == set()
+    assert again.stack._covered == {COVERED.capture_id}
+    again.stack._records = (COVERED,)
+    again.stack._rebuild_index()
+    assert COVERED.capture_id not in again.stack._index.hidden
     # Turned off while nothing covers it, it stays off whatever comes to cover it.
-    again.purchased.hide_images([COVERED.capture_id])
-    assert again.purchased._hidden == {COVERED.capture_id}
-    again.purchased._records = (COVERED, COVER)
-    again.purchased._rebuild_index()
-    assert COVERED.capture_id in again.purchased._index.hidden
+    again.stack.hide_images([COVERED.capture_id])
+    assert again.stack._hidden == {COVERED.capture_id}
+    again.stack._records = (COVERED, COVER)
+    again.stack._rebuild_index()
+    assert COVERED.capture_id in again.stack._index.hidden
     # Off because somebody said so, not because it is covered.
-    assert again.purchased._covered == frozenset()
+    assert again.stack._covered == frozenset()
 
 
 def test_an_image_turned_off_and_on_again_is_as_it_was(combined):
     """No choice is left behind: it would keep the image on, and downloaded, under
     whatever comes to cover it later."""
     streaming = combined.streaming
-    streaming.purchased.hide_images([COVER.capture_id])
-    assert streaming.purchased._hidden == {COVER.capture_id}
-    streaming.purchased.show_images([COVER.capture_id])
-    assert streaming.purchased._hidden == set() and streaming.purchased._shown == set()
-    assert streaming.purchased._index.chosen == frozenset()
+    streaming.stack.hide_images([COVER.capture_id])
+    assert streaming.stack._hidden == {COVER.capture_id}
+    streaming.stack.show_images([COVER.capture_id])
+    assert streaming.stack._hidden == set() and streaming.stack._shown == set()
+    assert streaming.stack._index.chosen == frozenset()
     assert "under newer images" not in combined.messages[-1]
     scope = imagerystream._PROJECT_SCOPE
-    assert combined.project.entries[(scope, rules.PURCHASED.shown_key)] == ""
-    assert combined.project.entries[(scope, rules.PURCHASED.hidden_key)] == ""
+    assert combined.project.entries[(scope, rules.SHOWN_KEY)] == ""
+    assert combined.project.entries[(scope, rules.HIDDEN_KEY)] == ""
 
 
 def test_images_turned_on_together_count_the_one_now_under_the_other(combined):
     streaming = combined.streaming
-    streaming.purchased.hide_images([COVER.capture_id, COVERED.capture_id])
+    streaming.stack.hide_images([COVER.capture_id, COVERED.capture_id])
     # With the newer image off nothing covers the older one: both are remembered.
-    assert streaming.purchased._hidden == {COVER.capture_id, COVERED.capture_id}
-    streaming.purchased.show_images([COVER.capture_id, COVERED.capture_id])
-    assert streaming.purchased._hidden == set() and streaming.purchased._shown == {
-        COVERED.capture_id
-    }
+    assert streaming.stack._hidden == {COVER.capture_id, COVERED.capture_id}
+    streaming.stack.show_images([COVER.capture_id, COVERED.capture_id])
+    assert streaming.stack._hidden == set() and streaming.stack._shown == {COVERED.capture_id}
     assert "1 of them are under newer images" in combined.messages[-1]
 
 
@@ -370,25 +370,25 @@ def test_show_all_after_hiding_the_image_on_top_says_what_it_turned_on(combined)
     """Bringing the newer image back puts the older one under it again: it is on by
     Show all, downloaded as viewed, and the message says so and how to undo it."""
     streaming = combined.streaming
-    streaming.purchased.hide_images([COVER.capture_id])
-    assert streaming.purchased._covered == frozenset()
-    streaming.purchased.show_all()
+    streaming.stack.hide_images([COVER.capture_id])
+    assert streaming.stack._covered == frozenset()
+    streaming.stack.show_all()
     assert "1 brought back" in combined.messages[-1]
     assert "1 image(s) under newer images" in combined.messages[-1]
     assert "Reset to defaults" in combined.messages[-1]
     # Only the image that would otherwise be off is remembered, and read under the other.
-    assert streaming.purchased._shown == {COVERED.capture_id}
-    assert streaming.purchased._index.chosen == {COVERED.capture_id}
+    assert streaming.stack._shown == {COVERED.capture_id}
+    assert streaming.stack._index.chosen == {COVERED.capture_id}
     scope = imagerystream._PROJECT_SCOPE
-    assert combined.project.entries[(scope, rules.PURCHASED.shown_key)] == COVERED.capture_id
+    assert combined.project.entries[(scope, rules.SHOWN_KEY)] == COVERED.capture_id
 
 
 def test_show_all_with_nothing_covered_remembers_nothing(combined):
     streaming = combined.streaming
-    streaming.purchased._records = (COVER,)
-    streaming.purchased._rebuild_index()
-    streaming.purchased.show_all()
-    assert streaming.purchased._shown == set()
+    streaming.stack._records = (COVER,)
+    streaming.stack._rebuild_index()
+    streaming.stack.show_all()
+    assert streaming.stack._shown == set()
     assert "under newer images" not in combined.messages[-1]
 
 
@@ -396,33 +396,33 @@ def test_show_all_before_the_catalog_is_known_loads_it_first(combined):
     """Which images are under newer ones is not known without the catalog."""
     streaming = combined.streaming
     _sign_in(streaming)
-    streaming.purchased._records = None
-    streaming.purchased._rebuild_index()
+    streaming.stack._records = None
+    streaming.stack._rebuild_index()
     loaded: list = []
 
     def load(then=None, **_kwargs):
         loaded.append(then)
-        streaming.purchased._records = (COVERED, COVER)
+        streaming.stack._records = (COVERED, COVER)
         then()
 
-    streaming.purchased._load_catalog = load
-    streaming.purchased.show_all()
+    streaming.stack._load_catalog = load
+    streaming.stack.show_all()
     assert len(loaded) == 1
-    assert streaming.purchased._shown == {COVERED.capture_id}
+    assert streaming.stack._shown == {COVERED.capture_id}
     assert "1 image(s) under newer images" in combined.messages[-1]
 
 
 def test_the_images_that_start_off_do_not_count_those_somebody_left_out_or_was_refused(combined):
     streaming = combined.streaming
-    assert streaming.purchased._covered == {COVERED.capture_id}
+    assert streaming.stack._covered == {COVERED.capture_id}
     # Left out by somebody while nothing covered it, then covered: off by that choice.
-    streaming.purchased._hidden = {COVERED.capture_id}
-    streaming.purchased._rebuild_index()
-    assert streaming.purchased._covered == frozenset() and streaming.purchased._covered_text() == ""
-    streaming.purchased._hidden = set()
+    streaming.stack._hidden = {COVERED.capture_id}
+    streaming.stack._rebuild_index()
+    assert streaming.stack._covered == frozenset() and streaming.stack._covered_text() == ""
+    streaming.stack._hidden = set()
     streaming._refused = {COVERED.capture_id}
-    streaming.purchased._rebuild_index()
-    assert streaming.purchased._covered == frozenset()
+    streaming.stack._rebuild_index()
+    assert streaming.stack._covered == frozenset()
 
 
 # --- an image that cannot be drawn ----------------------------------------------------------
@@ -473,20 +473,18 @@ def test_an_image_that_cannot_be_drawn_hides_nothing_until_it_can_be(combined, m
     assert combined.read == []
     assert streaming._failing == {COVER.capture_id}
     assert streaming._rebuild_scheduled and streaming._retry_due is not None
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     streaming._rebuild_changed()
     # The older image is drawn where the newer one would have been.
-    assert COVERED.capture_id not in streaming.purchased._index.hidden
-    assert streaming.purchased._covered == frozenset()
-    assert streaming.purchased._generation > generation
+    assert COVERED.capture_id not in streaming.stack._index.hidden
+    assert streaming.stack._covered == frozenset()
+    assert streaming.stack._generation > generation
     _draw_tiles(streaming)
     assert set(combined.read) == {COVERED.capture_id}
     # Not before its wait is over.
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     streaming._retry_failing()
-    assert (
-        streaming._failing == {COVER.capture_id} and streaming.purchased._generation == generation
-    )
+    assert streaming._failing == {COVER.capture_id} and streaming.stack._generation == generation
     assert forgotten == []
     # Then it is tried again: GDAL forgets the failed open, and it hides again.
     combined.broken.clear()
@@ -494,8 +492,8 @@ def test_an_image_that_cannot_be_drawn_hides_nothing_until_it_can_be(combined, m
     _retry(combined)
     assert forgotten == [rules.capture_url(8123, "tok", COVER.capture_id)]
     assert streaming._failing == frozenset() and streaming._retry_due is None
-    assert streaming.purchased._generation > generation
-    assert streaming.purchased._covered == {COVERED.capture_id}
+    assert streaming.stack._generation > generation
+    assert streaming.stack._covered == {COVERED.capture_id}
     _draw_tiles(streaming)
     assert set(combined.read) == {COVER.capture_id}
     # The tiles that drew it say so: it has been read since it was tried again.
@@ -667,24 +665,22 @@ def test_each_failing_image_waits_its_own_wait(combined, monkeypatch):
     quick_wait, quick = timers[-1]
     assert quick_wait == imagerystream._RETRY_DELAY_MS == pending_ms() and quick is not slow
     combined.clock.now += quick_wait / 1000
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     quick()
     # It alone is tried again. The image that stays broken waits out its own wait, and
     # this retry is not one it can fail.
-    assert streaming._failing == {COVER.capture_id} and streaming.purchased._generation > generation
+    assert streaming._failing == {COVER.capture_id} and streaming.stack._generation > generation
     assert COVERED.capture_id in streaming._tried and COVER.capture_id not in streaming._tried
     rest_wait, rest = pending_ms(), timers[-1][1]
     assert rest_wait == slow_wait - quick_wait
     # The timer that was replaced has nothing left to do.
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     slow()
-    assert (
-        streaming._failing == {COVER.capture_id} and streaming.purchased._generation == generation
-    )
+    assert streaming._failing == {COVER.capture_id} and streaming.stack._generation == generation
     # The image that stays broken is tried again when its own wait is over.
     combined.clock.now += rest_wait / 1000
     rest()
-    assert streaming._failing == frozenset() and streaming.purchased._generation > generation
+    assert streaming._failing == frozenset() and streaming.stack._generation > generation
     streaming._on_undrawn(COVER.capture_id)
     assert pending_ms() == imagerystream._RETRY_DELAY_MAX_MS
 
@@ -733,17 +729,15 @@ def test_no_retry_timer_outlasts_a_night_asleep(combined, monkeypatch):
     assert delay == imagerystream._RETRY_CHECK_MS < imagerystream._RETRY_DELAY_MAX_MS
     # The timer comes with the wait not over: nothing is tried, and it is set again.
     combined.clock.now += delay / 1000
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     look()
-    assert (
-        streaming._failing == {COVER.capture_id} and streaming.purchased._generation == generation
-    )
+    assert streaming._failing == {COVER.capture_id} and streaming.stack._generation == generation
     delay, look = timers[-1]
     assert delay == imagerystream._RETRY_CHECK_MS
     # Asleep all night. The wait ended hours ago, and the next look finds it so.
     combined.clock.now += 8 * 3600
     look()
-    assert streaming._failing == frozenset() and streaming.purchased._generation > generation
+    assert streaming._failing == frozenset() and streaming.stack._generation > generation
 
 
 def test_the_clock_goes_on_while_the_computer_sleeps():
@@ -807,12 +801,12 @@ def test_images_whose_long_waits_end_minutes_apart_fall_into_step(combined):
 
     waiting(apart)
     # Looked at before either wait is over, nothing is tried, however near the first is.
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     streaming._retry_failing()
-    assert len(streaming._failing) == 2 and streaming.purchased._generation == generation
+    assert len(streaming._failing) == 2 and streaming.stack._generation == generation
     # The first wait over, the second goes with it: one retry, the layer drawn again once.
     _retry(combined)
-    assert streaming._failing == frozenset() and streaming.purchased._generation == generation + 1
+    assert streaming._failing == frozenset() and streaming.stack._generation == generation + 1
     # Not an image with more of its wait to go than that.
     waiting(apart + 2)
     _retry(combined)
@@ -841,9 +835,9 @@ def test_a_reconnect_tries_every_failing_image_afresh(combined):
     assert streaming._forget_failing() == {COVER.capture_id}
     assert streaming._failing == frozenset() and streaming._retry_due is None
     # The retry that was pending has nothing left to do.
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     streaming._retry_failing(turn)
-    assert streaming.purchased._generation == generation
+    assert streaming.stack._generation == generation
     # A tile asked for before the reconnect says nothing of what fails after it.
     streaming._on_undrawn(COVER.capture_id, asked)
     assert streaming._failing == frozenset()
@@ -858,29 +852,29 @@ def test_a_reconnect_after_a_server_error_leaves_the_waits_of_failing_images_alo
     """It comes back every half minute for as long as a single image's layer cannot open."""
     streaming = combined.streaming
     _sign_in(streaming)
-    monkeypatch.setattr(imagerystream, "mosaic_layers", of_purchased([object()], []))
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: [object()])
     forgotten: list[str] = []
     monkeypatch.setattr(
         imagerystream, "_forget_gdal", lambda prefix, **_kwargs: forgotten.append(prefix)
     )
     streaming.ensure_started = lambda: streaming._proxy
-    streaming.purchased._refresh_mosaic_layers = lambda: None
+    streaming.stack._refresh_mosaic_layers = lambda: None
     for _ in range(3):
         streaming._on_undrawn(COVER.capture_id)
         _retry(combined)
     streaming._on_undrawn(COVER.capture_id)
     forgotten.clear()
-    due, generation = streaming._retry_due, streaming.purchased._generation
+    due, generation = streaming._retry_due, streaming.stack._generation
     streaming.reconnect_layers(afresh=False)
     assert streaming._failing == {COVER.capture_id}
-    assert streaming._retry_due == due and streaming.purchased._generation == generation
+    assert streaming._retry_due == due and streaming.stack._generation == generation
     assert _wait_ms(streaming, COVER.capture_id) == 8 * imagerystream._RETRY_DELAY_MS
     # Nor does GDAL forget that the image failed, or the next tile would read it again.
     assert forgotten == []
     # After a sign-in or a renewal every image is tried afresh, at once.
     streaming.reconnect_layers()
     assert forgotten == ["http://127.0.0.1:8123/tok/"]
-    assert streaming._failing == frozenset() and streaming.purchased._generation > generation
+    assert streaming._failing == frozenset() and streaming.stack._generation > generation
     streaming._on_undrawn(COVER.capture_id)
     assert _wait_ms(streaming, COVER.capture_id) == imagerystream._RETRY_DELAY_MS
 
@@ -968,32 +962,32 @@ def test_a_new_sign_in_draws_what_the_last_one_was_refused(combined):
     streaming._on_problem(COVER.capture_id, "visual", 403, "refused")
     streaming._on_undrawn(COVERED.capture_id)
     streaming._rebuild_changed()
-    assert COVER.capture_id in streaming.purchased._index.hidden
+    assert COVER.capture_id in streaming.stack._index.hidden
     # A renewal is not a sign-in: what this one was refused stays refused.
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     _signed_in_as(combined, "somebody@example.org")
     assert streaming._refused == {COVER.capture_id}
     assert streaming._failing == {COVERED.capture_id}
-    assert streaming.purchased._generation == generation
+    assert streaming.stack._generation == generation
     # Signed in again, to the same account. The stored credentials are reused, so nothing
     # but the plugin's word tells it from a renewal. Every image is asked for afresh, and
     # the stack is worked out without the refusal there and then.
     _signed_in_as(combined, "somebody@example.org", signed_in=True)
     assert streaming._refused == set() and streaming._failing == frozenset()
-    assert COVER.capture_id not in streaming.purchased._index.hidden
-    assert streaming.purchased._covered == {COVERED.capture_id}
-    assert streaming.purchased._generation > generation
+    assert COVER.capture_id not in streaming.stack._index.hidden
+    assert streaming.stack._covered == {COVERED.capture_id}
+    assert streaming.stack._generation > generation
     # A sign-in that changes nothing of this draws nothing again.
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     _signed_in_as(combined, "somebody@example.org", signed_in=True)
-    assert streaming.purchased._generation == generation
+    assert streaming.stack._generation == generation
     # A credential stored anew is a new sign-in too, whoever says so.
     streaming._on_problem(COVER.capture_id, "visual", 403, "refused")
     streaming._rebuild_changed()
-    assert COVER.capture_id in streaming.purchased._index.hidden
+    assert COVER.capture_id in streaming.stack._index.hidden
     _signed_in_as(combined, "somebody@example.org", "another")
     assert streaming._refused == set()
-    assert COVER.capture_id not in streaming.purchased._index.hidden
+    assert COVER.capture_id not in streaming.stack._index.hidden
 
 
 def test_another_account_starts_from_nothing_the_last_one_was_shown(combined, monkeypatch):
@@ -1005,28 +999,28 @@ def test_another_account_starts_from_nothing_the_last_one_was_shown(combined, mo
     streaming._on_undrawn(COVERED.capture_id)
     _draw_tiles(streaming)
     z, x, y = tile_at(-29.95, 10.05)
-    drawn = rules.TileRef("visual", streaming.purchased._generation, z, x, y)
-    assert streaming.purchased._tiles.get(drawn) is not None
+    drawn = rules.TileRef("visual", streaming.stack._generation, z, x, y)
+    assert streaming.stack._tiles.get(drawn) is not None
     timers: list = []
     monkeypatch.setattr(
         imagerystream,
         "QTimer",
         SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
     )
-    monkeypatch.setattr(imagerystream, "mosaic_layers", of_purchased([object()], []))
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: [object()])
     monkeypatch.setattr(imagerystream, "_forget_gdal", lambda prefix, **_kwargs: None)
-    streaming.purchased._refresh_mosaic_layers = lambda: None
+    streaming.stack._refresh_mosaic_layers = lambda: None
     loaded: list[int] = []
-    streaming.purchased._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
-    generation = streaming.purchased._generation
+    streaming.stack._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
+    generation = streaming.stack._generation
     _signed_in_as(combined, "another@example.org")
     # Not the tiles drawn for the last account, nor its catalog, refusals and failures.
-    assert streaming.purchased._tiles.get(drawn) is None
-    assert streaming.purchased._records is None and streaming.purchased._index.records == ()
+    assert streaming.stack._tiles.get(drawn) is None
+    assert streaming.stack._records is None and streaming.stack._index.records == ()
     assert streaming._refused == set() and streaming._failing == frozenset()
     assert streaming._retry_due is None
     # New tile URLs, and this account's own catalog.
-    assert streaming.purchased._generation > generation
+    assert streaming.stack._generation > generation
     for call in timers:
         call()
     assert loaded == [1]
@@ -1045,16 +1039,16 @@ def test_another_account_reads_its_catalog_with_only_the_footprints_shown(combin
         SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
     )
     footprints = SimpleNamespace(fields=lambda: SimpleNamespace(indexOf=lambda _name: -1))
-    monkeypatch.setattr(imagerystream, "footprints_layer", of_purchased(footprints))
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: footprints)
     loaded: list[int] = []
-    streaming.purchased._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
+    streaming.stack._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
     _signed_in_as(combined, "another@example.org", signed_in=True)
-    assert streaming.purchased._records is None
+    assert streaming.stack._records is None
     for call in timers:
         call()
     assert loaded == [1]
     # With a combined layer as well, the reconnect is what reads it: once, not twice.
-    monkeypatch.setattr(imagerystream, "mosaic_layers", of_purchased([object()], []))
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: [object()])
     reconnected: list[int] = []
     streaming.reconnect_layers = lambda **_kwargs: reconnected.append(1)
     timers.clear()
@@ -1079,11 +1073,11 @@ def test_signing_in_after_signing_out_reads_the_catalog_with_only_the_footprints
         SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
     )
     footprints = SimpleNamespace(fields=lambda: SimpleNamespace(indexOf=lambda _name: -1))
-    monkeypatch.setattr(imagerystream, "footprints_layer", of_purchased(footprints))
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: footprints)
     loaded: list[int] = []
-    streaming.purchased._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
+    streaming.stack._load_catalog = lambda *_args, **_kwargs: loaded.append(1)
     streaming.sign_out()
-    assert streaming.purchased._records is None and loaded == []
+    assert streaming.stack._records is None and loaded == []
     _signed_in_as(combined, "another@example.org", signed_in=True)
     for call in timers:
         call()
@@ -1106,9 +1100,9 @@ def test_another_account_after_a_sign_in_ran_out_hears_of_images_that_cannot_be_
     monkeypatch.setattr(
         imagerystream, "QTimer", SimpleNamespace(singleShot=lambda _delay, _call: None)
     )
-    monkeypatch.setattr(imagerystream, "mosaic_layers", of_purchased([object()], []))
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: [object()])
     monkeypatch.setattr(imagerystream, "_forget_gdal", lambda prefix, **_kwargs: None)
-    streaming.purchased._refresh_mosaic_layers = lambda: None
+    streaming.stack._refresh_mosaic_layers = lambda: None
     streaming._needs_reconnect = True  # a 401 came: the last account's sign-in ran out
     _signed_in_as(combined, "another@example.org", signed_in=True)
     assert not streaming._needs_reconnect
@@ -1141,7 +1135,7 @@ def test_a_label_takes_its_date_from_what_the_tile_under_the_view_drew(combined)
 
     def draw_the_middle() -> None:
         z, x, y = tile_at(*centre)
-        streaming._render_tile(rules.TileRef("visual", streaming.purchased._generation, z, x, y))
+        streaming._render_tile(rules.TileRef("visual", streaming.stack._generation, z, x, y))
 
     # A tile at the edge of the view could not draw the newer image, which waits to be
     # tried again. The tile in the middle draws it.
@@ -1179,8 +1173,8 @@ def test_a_label_takes_its_date_from_the_tile_of_the_zoom_the_view_is_drawn_from
     # changes nothing of what the layer draws, and no tile is drawn again for it.
     under = COVERED
     top = capture(3, NEW, (-30.05, 9.95, -29.85, 10.15), outline=False)
-    streaming.purchased._records = (under, top)
-    streaming.purchased._rebuild_index()
+    streaming.stack._records = (under, top)
+    streaming.stack._rebuild_index()
     layer = _combined_layer()
     centre = (-29.95, 10.05)
     view = SimpleNamespace(zoom=14)
@@ -1189,7 +1183,7 @@ def test_a_label_takes_its_date_from_the_tile_of_the_zoom_the_view_is_drawn_from
 
     def draw_the_middle() -> None:
         x, y = rules.tile_at(*centre, view.zoom)
-        tile = rules.TileRef("visual", streaming.purchased._generation, view.zoom, x, y)
+        tile = rules.TileRef("visual", streaming.stack._generation, view.zoom, x, y)
         streaming._render_tile(tile)
 
     draw_the_middle()
@@ -1197,10 +1191,10 @@ def test_a_label_takes_its_date_from_the_tile_of_the_zoom_the_view_is_drawn_from
     # Zoomed in, the tile in the middle cannot draw the image on top.
     view.zoom = 15
     combined.broken.add(top.capture_id)
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     draw_the_middle()
     streaming._rebuild_changed()
-    assert streaming._failing == {top.capture_id} and streaming.purchased._generation == generation
+    assert streaming._failing == {top.capture_id} and streaming.stack._generation == generation
     assert streaming._capture_in_view(layer).stac_id == under.stac_id
     # Zoomed out again, QGIS draws the tile it kept, which shows the image on top.
     view.zoom = 14
@@ -1232,24 +1226,24 @@ def test_a_failed_draw_that_hid_nothing_does_not_redraw_the_layer(combined):
     streaming = combined.streaming
     _sign_in(streaming)
     streaming._on_undrawn(COVERED.capture_id)  # the older image: it covers nothing
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     streaming._rebuild_changed()
-    assert streaming.purchased._generation == generation
+    assert streaming.stack._generation == generation
 
 
 def test_refusals_arriving_together_work_the_stack_out_once(combined):
     streaming = combined.streaming
     rebuilt: list[int] = []
-    rebuild = streaming.purchased._rebuild_index
-    streaming.purchased._rebuild_index = lambda *args, **kwargs: (rebuilt.append(1), rebuild())[1]
+    rebuild = streaming.stack._rebuild_index
+    streaming.stack._rebuild_index = lambda *args, **kwargs: (rebuilt.append(1), rebuild())[1]
     streaming._on_problem(COVER.capture_id, "visual", 403, "refused")
     streaming._on_problem(COVERED.capture_id, "visual", 404, "gone")
     assert rebuilt == [] and streaming._rebuild_scheduled
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     streaming._rebuild_changed()
     assert rebuilt == [1]
-    assert {COVER.capture_id, COVERED.capture_id} <= streaming.purchased._index.hidden
-    assert streaming.purchased._generation > generation
+    assert {COVER.capture_id, COVERED.capture_id} <= streaming.stack._index.hidden
+    assert streaming.stack._generation > generation
 
 
 def test_an_account_refused_every_image_is_warned_once(combined):
@@ -1282,72 +1276,77 @@ def test_an_account_refused_every_image_is_warned_once(combined):
 
 def test_a_new_project_does_not_keep_the_last_projects_choices(combined):
     streaming = combined.streaming
-    streaming.purchased.hide_images([COVER.capture_id])
-    generation = streaming.purchased._generation
+    streaming.stack.hide_images([COVER.capture_id])
+    generation = streaming.stack._generation
     streaming.on_project_cleared()
-    assert streaming.purchased._hidden == set() and streaming.purchased._shown == set()
-    assert COVER.capture_id not in streaming.purchased._index.hidden
-    assert streaming.purchased._generation > generation
+    assert streaming.stack._hidden == set() and streaming.stack._shown == set()
+    assert COVER.capture_id not in streaming.stack._index.hidden
+    assert streaming.stack._generation > generation
     # Forgotten in memory only: the project that is gone keeps what was saved in it.
     scope = imagerystream._PROJECT_SCOPE
-    assert combined.project.entries[(scope, rules.PURCHASED.hidden_key)] == COVER.capture_id
+    assert combined.project.entries[(scope, rules.HIDDEN_KEY)] == COVER.capture_id
     # With nothing to forget, nothing is redrawn.
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     streaming.on_project_cleared()
-    assert streaming.purchased._generation == generation
+    assert streaming.stack._generation == generation
 
 
 def test_resetting_the_choices_goes_back_to_what_the_layer_draws_by_itself(combined):
     streaming = combined.streaming
-    streaming.purchased.show_all()
-    assert (
-        COVERED.capture_id in streaming.purchased._index.chosen and not streaming.purchased._covered
-    )
+    streaming.stack.show_all()
+    assert COVERED.capture_id in streaming.stack._index.chosen and not streaming.stack._covered
     assert "Reset to defaults" in combined.messages[-1]
-    streaming.purchased.reset_choices()
-    assert streaming.purchased._hidden == set() and streaming.purchased._shown == set()
-    assert streaming.purchased._index.chosen == frozenset()
-    assert streaming.purchased._covered == {COVERED.capture_id}
+    streaming.stack.reset_choices()
+    assert streaming.stack._hidden == set() and streaming.stack._shown == set()
+    assert streaming.stack._index.chosen == frozenset()
+    assert streaming.stack._covered == {COVERED.capture_id}
     assert "1 choice(s)" in combined.messages[-1]
     assert "1 image(s) wholly under newer images" in combined.messages[-1]
     _draw_tiles(streaming)
     assert COVERED.capture_id not in combined.read
     # Saved, so the project opens the same way.
     scope = imagerystream._PROJECT_SCOPE
-    assert combined.project.entries[(scope, rules.PURCHASED.shown_key)] == ""
-    assert combined.project.entries[(scope, rules.PURCHASED.hidden_key)] == ""
+    assert combined.project.entries[(scope, rules.SHOWN_KEY)] == ""
+    assert combined.project.entries[(scope, rules.HIDDEN_KEY)] == ""
     # A hidden image comes back too.
-    streaming.purchased.hide_images([COVER.capture_id])
-    streaming.purchased.reset_choices()
-    assert COVER.capture_id not in streaming.purchased._index.hidden
+    streaming.stack.hide_images([COVER.capture_id])
+    streaming.stack.reset_choices()
+    assert COVER.capture_id not in streaming.stack._index.hidden
 
 
 def test_another_projects_choices_are_not_drawn_from_tiles_kept_for_the_last(combined):
     streaming = combined.streaming
     z, x, y = tile_at(-29.95, 10.05)
-    before = rules.TileRef("visual", streaming.purchased._generation, z, x, y)
+    before = rules.TileRef("visual", streaming.stack._generation, z, x, y)
     streaming._render_tile(before)
     assert combined.read == [COVER.capture_id]
-    assert streaming.purchased._tiles.get(before) is not None
+    assert streaming.stack._tiles.get(before) is not None
     # Another project is opened, in which somebody left the newer image out.
     scope = imagerystream._PROJECT_SCOPE
-    combined.project.entries[(scope, rules.PURCHASED.hidden_key)] = COVER.capture_id
+    combined.project.entries[(scope, rules.HIDDEN_KEY)] = COVER.capture_id
     streaming.on_project_read()
-    assert streaming.purchased._generation > before.generation
-    assert streaming.purchased._tiles.get(before) is None
+    assert streaming.stack._generation > before.generation
+    assert streaming.stack._tiles.get(before) is None
     combined.read.clear()
-    streaming._render_tile(rules.TileRef("visual", streaming.purchased._generation, z, x, y))
+    streaming._render_tile(rules.TileRef("visual", streaming.stack._generation, z, x, y))
     assert combined.read == [COVERED.capture_id]
 
 
-def _catalog_of(combined, monkeypatch, reads: list[dict]) -> list[int]:
-    """Serve ``reads`` -- one ``{offset: page}`` per read of the catalog -- and run tasks
-    at once. Returns the offsets asked for, as they come."""
+def _catalog_of(combined, monkeypatch, reads: list[dict], *, planetscope=()) -> list[int]:
+    """Serve ``reads`` -- one ``{offset: page}`` per read of the purchased imagery's
+    catalog -- and run tasks at once. The PlanetScope images' catalogue lists the
+    features ``planetscope``, or fails with it when it is an error. Returns the offsets
+    asked for of the purchased imagery's catalog, as they come."""
     _sign_in(combined.streaming)
     asked: list[int] = []
     state = {"read": -1}
 
-    def fetch(_base_url, _path, _authcfg, _feedback, *, offset, limit):
+    def fetch(_base_url, path, _authcfg, _feedback, *, offset, limit):
+        if path == PLANETSCOPE_PATH:
+            if isinstance(planetscope, Exception):
+                raise planetscope
+            listed = list(planetscope)
+            return {"features": listed, "next_offset": None, "numberMatched": len(listed)}
         if offset == 0:
             state["read"] += 1
         asked.append(offset)
@@ -1377,15 +1376,15 @@ def test_an_image_added_while_the_catalog_is_read_is_not_missed(combined, monkey
             {0: {"features": [added, newer, older], "next_offset": None, "numberMatched": 3}},
         ],
     )
-    streaming.purchased._records = None
-    streaming.purchased._load_catalog()
+    streaming.stack._records = None
+    streaming.stack._load_catalog()
     assert asked == [0, 1, 0]
-    assert [record.capture_id for record in streaming.purchased._records] == [
+    assert [record.capture_id for record in streaming.stack._records] == [
         capture(3, NEW, (0, 0, 1, 1)).capture_id,
         COVER.capture_id,
         COVERED.capture_id,
     ]
-    assert streaming.purchased._covered == {COVERED.capture_id}
+    assert streaming.stack._covered == {COVERED.capture_id}
 
 
 def test_an_image_still_repeated_on_the_second_read_is_kept_once(combined, monkeypatch):
@@ -1397,20 +1396,20 @@ def test_an_image_still_repeated_on_the_second_read_is_kept_once(combined, monke
         1: {"features": [newer, older], "next_offset": None, "numberMatched": 3},
     }
     asked = _catalog_of(combined, monkeypatch, [pages])
-    streaming.purchased._records = None
-    streaming.purchased._load_catalog(footprints=False, announce=True)
+    streaming.stack._records = None
+    streaming.stack._load_catalog(footprints=False, announce=True)
     assert asked == [0, 1] * imagerystream.CATALOG_READS
-    assert streaming.purchased._records == (COVER, COVERED)
+    assert streaming.stack._records == (COVER, COVERED)
     # The newer image is drawn, not taken to be under its own second listing.
-    assert COVER.capture_id not in streaming.purchased._index.hidden
-    assert streaming.purchased._covered == {COVERED.capture_id}
+    assert COVER.capture_id not in streaming.stack._index.hidden
+    assert streaming.stack._covered == {COVERED.capture_id}
 
 
 def test_the_catalog_is_said_to_be_cut_short_only_when_it_was(combined, monkeypatch):
     streaming = combined.streaming
     filled: list = []
     layer = SimpleNamespace(name=lambda: "Imagery footprints")
-    streaming.purchased._fill_footprints = lambda records: (filled.append(records), layer)[1]
+    streaming.stack._fill_footprints = lambda records: (filled.append(records), layer)[1]
     newer = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
     older = feature(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False)
     # The count is one more than was read, as when an image is added meanwhile.
@@ -1419,7 +1418,7 @@ def test_the_catalog_is_said_to_be_cut_short_only_when_it_was(combined, monkeypa
         monkeypatch,
         [{0: {"features": [newer, older], "next_offset": None, "numberMatched": 3}}],
     )
-    streaming.purchased._load_catalog(footprints=True, announce=True)
+    streaming.stack._load_catalog(footprints=True, announce=True)
     assert filled and "only the newest" not in combined.messages[-1]
     # Every page allowed was read and the catalog has more.
     monkeypatch.setattr(imagerystream, "FOOTPRINT_MAX_PAGES", 1)
@@ -1428,28 +1427,26 @@ def test_the_catalog_is_said_to_be_cut_short_only_when_it_was(combined, monkeypa
         monkeypatch,
         [{0: {"features": [newer], "next_offset": 1, "numberMatched": 2}}],
     )
-    streaming.purchased._load_catalog(footprints=True, announce=True)
+    streaming.stack._load_catalog(footprints=True, announce=True)
     assert "The catalog lists 2; only the newest 1 were loaded." in combined.messages[-1]
 
 
 def test_filling_the_footprints_does_not_recolour_the_ones_it_replaces(combined, monkeypatch):
     streaming = combined.streaming
     updated: list[int] = []
-    streaming.purchased._update_footprint_shown = lambda: updated.append(1)
-    streaming.purchased._fill_footprints = lambda records: SimpleNamespace(
-        name=lambda: "footprints"
-    )
+    streaming.stack._update_footprint_shown = lambda: updated.append(1)
+    streaming.stack._fill_footprints = lambda records: SimpleNamespace(name=lambda: "footprints")
     newer = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
     _catalog_of(
         combined,
         monkeypatch,
         [{0: {"features": [newer], "next_offset": None, "numberMatched": 1}}],
     )
-    streaming.purchased._load_catalog(footprints=True)
+    streaming.stack._load_catalog(footprints=True)
     assert updated == []
     # With no footprints layer to fill, the rebuild keeps what there is up to date.
     monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: None)
-    streaming.purchased._load_catalog()
+    streaming.stack._load_catalog()
     assert updated == [1]
 
 
@@ -1491,27 +1488,18 @@ VIEW = (-30.01, 9.99, -29.89, 10.11)
 
 
 class FakeDock:
-    """What the panel was last told to show under Images in view.
+    """What the panel was last told to show under Images in view."""
 
-    ``rows``, ``note`` and ``selected`` are the purchased imagery's list; the PlanetScope
-    section's list is in ``planetscope``, a panel like this one.
-    """
-
-    def __init__(self, *, planetscope: bool = True) -> None:
+    def __init__(self) -> None:
         self.rows: list = []
         self.note = ""
         self.selected: list[str] | None = None
-        self.planetscope = FakeDock(planetscope=False) if planetscope else None
 
-    def _of(self, catalogue: str) -> FakeDock:
-        return self if catalogue == rules.PURCHASED.key else self.planetscope
+    def set_imagery_rows(self, rows, note):
+        self.rows, self.note = list(rows), note
 
-    def set_imagery_rows(self, rows, note, catalogue=rules.PURCHASED.key):
-        listed = self._of(catalogue)
-        listed.rows, listed.note = list(rows), note
-
-    def select_imagery_rows(self, capture_ids, catalogue=rules.PURCHASED.key):
-        self._of(catalogue).selected = list(capture_ids)
+    def select_imagery_rows(self, capture_ids):
+        self.selected = list(capture_ids)
 
     def ids(self) -> list[str]:
         return [row.capture_id for row in self.rows]
@@ -1534,8 +1522,8 @@ def _reopened(plugin, records) -> imagerystream.ImageryStreaming:
     """The same project opened again in another session."""
     again = imagerystream.ImageryStreaming(plugin)
     again._cover_factory = lambda: boxes_cover
-    again.purchased._records = tuple(records)
-    again.purchased._load_choices()
+    again.stack._records = tuple(records)
+    again.stack._load_choices()
     return again
 
 
@@ -1549,14 +1537,14 @@ def test_the_list_holds_the_images_in_view_top_first_with_their_states(listed):
     listed.streaming.refresh_view_list()
     assert dock.rows == [] and dock.note == "No catalog images in view."
     # Signed out: no catalog to list.
-    listed.streaming.purchased._records = None
-    listed.streaming.purchased._rebuild_index()
+    listed.streaming.stack._records = None
+    listed.streaming.stack._rebuild_index()
     assert "footprints" in dock.note
 
 
 def test_ticking_a_covered_image_draws_it_and_is_saved_with_the_project(listed):
     streaming, project = listed.streaming, listed.project
-    streaming.purchased.set_image_shown(COVERED.capture_id, True)
+    streaming.stack.set_image_shown(COVERED.capture_id, True)
     _draw_tiles(streaming)
     assert COVERED.capture_id in listed.read
     assert COVERED.capture_id in _saved(project, "imagery_shown")
@@ -1564,38 +1552,38 @@ def test_ticking_a_covered_image_draws_it_and_is_saved_with_the_project(listed):
     # A tick says nothing on the message bar: the row says it.
     assert listed.messages == []
     again = _reopened(listed.plugin, (COVERED, COVER))
-    assert COVERED.capture_id not in again.purchased._index.hidden
+    assert COVERED.capture_id not in again.stack._index.hidden
     # Unticked: the same choice as Hide selected images.
-    streaming.purchased.set_image_shown(COVER.capture_id, False)
+    streaming.stack.set_image_shown(COVER.capture_id, False)
     assert COVER.capture_id in _saved(project, "imagery_hidden")
-    assert COVER.capture_id in streaming.purchased._index.hidden
+    assert COVER.capture_id in streaming.stack._index.hidden
     assert listed.plugin.dock.rows[0].state == "off"
 
 
 def test_a_tick_is_the_same_choice_as_show_or_hide_selected(listed):
     streaming = listed.streaming
-    streaming.purchased.set_image_shown(COVERED.capture_id, True)
-    by_tick = (set(streaming.purchased._shown), set(streaming.purchased._hidden))
-    streaming.purchased.reset_choices()
-    streaming.purchased.show_images([COVERED.capture_id])
-    assert (set(streaming.purchased._shown), set(streaming.purchased._hidden)) == by_tick
+    streaming.stack.set_image_shown(COVERED.capture_id, True)
+    by_tick = (set(streaming.stack._shown), set(streaming.stack._hidden))
+    streaming.stack.reset_choices()
+    streaming.stack.show_images([COVERED.capture_id])
+    assert (set(streaming.stack._shown), set(streaming.stack._hidden)) == by_tick
 
 
 def test_a_tick_that_changes_nothing_is_not_remembered(listed):
     """Unticked and ticked again, an image is as it was. Remembered as turned on, it
     would be drawn, and downloaded, under images that come to cover it later."""
     streaming, project = listed.streaming, listed.project
-    streaming.purchased.set_image_shown(COVER.capture_id, False)
-    streaming.purchased.set_image_shown(COVER.capture_id, True)
-    assert (streaming.purchased._shown, streaming.purchased._hidden) == (set(), set())
+    streaming.stack.set_image_shown(COVER.capture_id, False)
+    streaming.stack.set_image_shown(COVER.capture_id, True)
+    assert (streaming.stack._shown, streaming.stack._hidden) == (set(), set())
     assert _saved(project, "imagery_shown") == "" and _saved(project, "imagery_hidden") == ""
     # A covered image ticked and unticked is covered again, not turned off: turning off
     # the image over it brings it back, as it would any covered image.
-    streaming.purchased.set_image_shown(COVERED.capture_id, True)
-    streaming.purchased.set_image_shown(COVERED.capture_id, False)
-    assert (streaming.purchased._shown, streaming.purchased._hidden) == (set(), set())
+    streaming.stack.set_image_shown(COVERED.capture_id, True)
+    streaming.stack.set_image_shown(COVERED.capture_id, False)
+    assert (streaming.stack._shown, streaming.stack._hidden) == (set(), set())
     assert [row.state for row in listed.plugin.dock.rows] == ["shown", "covered"]
-    streaming.purchased.set_image_shown(COVER.capture_id, False)
+    streaming.stack.set_image_shown(COVER.capture_id, False)
     assert [row.state for row in listed.plugin.dock.rows] == ["off", "shown"]
 
 
@@ -1614,8 +1602,8 @@ def test_a_turned_view_lists_only_the_images_it_shows(listed):
     """A rotated map: the view's box in degrees reaches past its corners."""
     streaming, dock = listed.streaming, listed.plugin.dock
     corner = capture(8, NEW, (-29.9, 10.1, -29.895, 10.105))
-    streaming.purchased._records = (COVERED, COVER, corner)
-    streaming.purchased._rebuild_index()
+    streaming.stack._records = (COVERED, COVER, corner)
+    streaming.stack._rebuild_index()
     assert corner.capture_id in dock.ids()
     streaming._view_polygon = lambda: [
         (-29.95, 9.99),
@@ -1636,8 +1624,8 @@ LARGE = capture(4, OLD, (-30.05, 9.95, -29.85, 10.15))
 @pytest.fixture
 def stacked(listed):
     """The small new image over the large old one: dragging the old one up covers it."""
-    listed.streaming.purchased._records = (SMALL, LARGE)
-    listed.streaming.purchased._rebuild_index()
+    listed.streaming.stack._records = (SMALL, LARGE)
+    listed.streaming.stack._rebuild_index()
     listed.read.clear()
     return listed
 
@@ -1645,16 +1633,13 @@ def stacked(listed):
 def test_dragging_rows_sets_the_order_drawn_and_covered(stacked):
     streaming, project, dock = stacked.streaming, stacked.project, stacked.plugin.dock
     assert dock.ids() == [SMALL.capture_id, LARGE.capture_id]
-    generation = streaming.purchased._generation
-    streaming.purchased._tiles.put("a tile", b"PNG")
+    generation = streaming.stack._generation
+    streaming.stack._tiles.put("a tile", b"PNG")
 
-    streaming.purchased.set_order([LARGE.capture_id, SMALL.capture_id])
+    streaming.stack.set_order([LARGE.capture_id, SMALL.capture_id])
 
     # The tiles drawn before are dropped, and the layer asks for new ones.
-    assert (
-        streaming.purchased._generation > generation
-        and streaming.purchased._tiles.get("a tile") is None
-    )
+    assert streaming.stack._generation > generation and streaming.stack._tiles.get("a tile") is None
     assert _saved(project, "imagery_order") == f"{LARGE.capture_id},{SMALL.capture_id}"
     # The large old image is now on top, and wholly covers the small new one: it starts
     # off and is not downloaded.
@@ -1664,54 +1649,53 @@ def test_dragging_rows_sets_the_order_drawn_and_covered(stacked):
     _draw_tiles(streaming)
     assert set(stacked.read) == {LARGE.capture_id}
     # Turned on, the small one draws, under the large one.
-    streaming.purchased.set_image_shown(SMALL.capture_id, True)
-    plan = streaming.purchased._index.tile((-29.96, 10.04, -29.94, 10.06), "visual")
+    streaming.stack.set_image_shown(SMALL.capture_id, True)
+    plan = streaming.stack._index.tile((-29.96, 10.04, -29.94, 10.06), "visual")
     assert [record.capture_id for record in plan.records] == [SMALL.capture_id, LARGE.capture_id]
 
 
 def test_messages_name_the_images_above_in_an_order_somebody_dragged(stacked):
     """The large old image dragged on top: what covers the small one is not newer."""
     streaming = stacked.streaming
-    streaming.purchased.set_order([LARGE.capture_id, SMALL.capture_id])
+    streaming.stack.set_order([LARGE.capture_id, SMALL.capture_id])
     assert (
-        "1 image(s) wholly under the images above them start off"
-        in streaming.purchased._covered_text()
+        "1 image(s) wholly under the images above them start off" in streaming.stack._covered_text()
     )
-    streaming.purchased._announce_mosaic(SimpleNamespace(name=lambda: "Imagery"), added=False)
+    streaming.stack._announce_mosaic(SimpleNamespace(name=lambda: "Imagery"), added=False)
     assert "in the order you dragged" in stacked.messages[-1]
-    streaming.purchased.show_images([SMALL.capture_id])
+    streaming.stack.show_images([SMALL.capture_id])
     assert "under the images above them" in stacked.messages[-1]
     assert "although those images hide them" in stacked.messages[-1]
-    streaming.purchased.set_image_shown(SMALL.capture_id, False)
-    streaming.purchased.show_all()
+    streaming.stack.set_image_shown(SMALL.capture_id, False)
+    streaming.stack.show_all()
     assert "1 image(s) under the images above them" in stacked.messages[-1]
     assert not any("newer" in message for message in stacked.messages)
     # Back to the defaults, the images above are the newer ones again.
-    streaming.purchased.reset_choices()
-    streaming.purchased.show_images([LARGE.capture_id])
+    streaming.stack.reset_choices()
+    streaming.stack.show_images([LARGE.capture_id])
     assert "newest images on top" in stacked.messages[-2]
-    streaming.purchased._announce_mosaic(SimpleNamespace(name=lambda: "Imagery"), added=False)
+    streaming.stack._announce_mosaic(SimpleNamespace(name=lambda: "Imagery"), added=False)
     assert "newer images on top" in stacked.messages[-1]
 
 
 def test_the_order_dragged_is_restored_with_the_project(stacked):
-    stacked.streaming.purchased.set_order([LARGE.capture_id, SMALL.capture_id])
+    stacked.streaming.stack.set_order([LARGE.capture_id, SMALL.capture_id])
     again = _reopened(stacked.plugin, (SMALL, LARGE))
-    assert [record.capture_id for record in again.purchased._drawn] == [
+    assert [record.capture_id for record in again.stack._drawn] == [
         LARGE.capture_id,
         SMALL.capture_id,
     ]
-    assert SMALL.capture_id in again.purchased._covered
+    assert SMALL.capture_id in again.stack._covered
 
 
 def test_new_images_take_their_default_places_around_the_order_dragged(stacked):
     streaming = stacked.streaming
-    streaming.purchased.set_order([LARGE.capture_id, SMALL.capture_id])
+    streaming.stack.set_order([LARGE.capture_id, SMALL.capture_id])
     newest = capture(5, "2026-06-01T00:00:00+00:00", (-30.0, 10.0, -29.95, 10.05))
     oldest = capture(6, "2024-06-01T00:00:00+00:00", (-30.0, 10.0, -29.95, 10.05))
-    streaming.purchased._records = (SMALL, LARGE, newest, oldest)
-    streaming.purchased._rebuild_index()
-    assert [record.capture_id for record in streaming.purchased._drawn] == [
+    streaming.stack._records = (SMALL, LARGE, newest, oldest)
+    streaming.stack._rebuild_index()
+    assert [record.capture_id for record in streaming.stack._drawn] == [
         newest.capture_id,
         LARGE.capture_id,
         SMALL.capture_id,
@@ -1721,10 +1705,10 @@ def test_new_images_take_their_default_places_around_the_order_dragged(stacked):
 
 def test_dropping_rows_in_the_order_they_had_changes_nothing(stacked):
     streaming = stacked.streaming
-    generation = streaming.purchased._generation
+    generation = streaming.stack._generation
     stacked.plugin.dock.rows = []
-    streaming.purchased.set_order([SMALL.capture_id, LARGE.capture_id])
-    assert streaming.purchased._generation == generation
+    streaming.stack.set_order([SMALL.capture_id, LARGE.capture_id])
+    assert streaming.stack._generation == generation
     assert _saved(stacked.project, "imagery_order") == ""
     # The rows are drawn again all the same, as they stand.
     assert stacked.plugin.dock.ids() == [SMALL.capture_id, LARGE.capture_id]
@@ -1732,42 +1716,42 @@ def test_dropping_rows_in_the_order_they_had_changes_nothing(stacked):
 
 def test_reset_to_defaults_forgets_every_choice_and_the_order(stacked):
     streaming, project = stacked.streaming, stacked.project
-    streaming.purchased.set_order([LARGE.capture_id, SMALL.capture_id])
-    streaming.purchased.set_image_shown(SMALL.capture_id, True)
-    streaming.purchased.hide_images([LARGE.capture_id])
-    generation = streaming.purchased._generation
+    streaming.stack.set_order([LARGE.capture_id, SMALL.capture_id])
+    streaming.stack.set_image_shown(SMALL.capture_id, True)
+    streaming.stack.hide_images([LARGE.capture_id])
+    generation = streaming.stack._generation
 
-    streaming.purchased.reset_choices()
+    streaming.stack.reset_choices()
 
-    assert streaming.purchased._generation > generation
+    assert streaming.stack._generation > generation
     for key in ("imagery_order", "imagery_shown", "imagery_hidden"):
         assert _saved(project, key) == ""
-    assert [record.capture_id for record in streaming.purchased._drawn] == [
+    assert [record.capture_id for record in streaming.stack._drawn] == [
         SMALL.capture_id,
         LARGE.capture_id,
     ]
     assert stacked.plugin.dock.note == "2 image(s) in view, top first."
     assert "forgot 2 choice(s) about images and the order you dragged" in stacked.messages[-1]
     # And after Show all images, Reset turns images wholly under newer ones off again.
-    streaming.purchased._records = (COVERED, COVER)
-    streaming.purchased.show_all()
-    streaming.purchased.reset_choices()
-    assert COVERED.capture_id in streaming.purchased._covered
-    assert COVERED.capture_id in streaming.purchased._index.hidden
+    streaming.stack._records = (COVERED, COVER)
+    streaming.stack.show_all()
+    streaming.stack.reset_choices()
+    assert COVERED.capture_id in streaming.stack._covered
+    assert COVERED.capture_id in streaming.stack._index.hidden
 
 
 def test_a_new_project_starts_from_the_defaults(stacked):
     streaming = stacked.streaming
-    streaming.purchased.set_order([LARGE.capture_id, SMALL.capture_id])
-    streaming.purchased.hide_images([LARGE.capture_id])
+    streaming.stack.set_order([LARGE.capture_id, SMALL.capture_id])
+    streaming.stack.hide_images([LARGE.capture_id])
     # File > New: QGIS clears the project. Nothing of the last one's choices is kept.
     streaming.on_project_cleared()
     assert (
-        streaming.purchased._hidden,
-        streaming.purchased._shown,
-        streaming.purchased._order,
+        streaming.stack._hidden,
+        streaming.stack._shown,
+        streaming.stack._order,
     ) == (set(), set(), [])
-    assert [record.capture_id for record in streaming.purchased._drawn] == [
+    assert [record.capture_id for record in streaming.stack._drawn] == [
         SMALL.capture_id,
         LARGE.capture_id,
     ]
@@ -1821,10 +1805,10 @@ class FakeFootprints:
 def test_selecting_rows_selects_their_footprints_and_back(listed, monkeypatch):
     streaming, dock = listed.streaming, listed.plugin.dock
     layer = FakeFootprints((COVERED, COVER), on_select=streaming._map_selection_changed)
-    monkeypatch.setattr(imagerystream, "footprints_layer", of_purchased(layer))
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: layer)
 
     rows = [COVER.capture_id, COVERED.capture_id]
-    streaming.purchased.select_footprints([COVER.capture_id], rows)
+    streaming.stack.select_footprints([COVER.capture_id], rows)
     assert layer.selected == [11]
     # The map's answer to that selection is not echoed back to the list.
     assert dock.selected is None
@@ -1846,17 +1830,17 @@ def test_selecting_a_row_leaves_the_footprints_the_list_does_not_hold(listed, mo
     layer = FakeFootprints(
         (COVERED, COVER, elsewhere), on_select=lambda layer: selections.append(layer.selected)
     )
-    monkeypatch.setattr(imagerystream, "footprints_layer", of_purchased(layer))
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: layer)
     rows = [COVER.capture_id, COVERED.capture_id]
     layer.selected = [10, 12]
 
-    streaming.purchased.select_footprints([COVER.capture_id], rows)
+    streaming.stack.select_footprints([COVER.capture_id], rows)
     assert layer.selected == [11, 12]
     # Rows unselected unselect their own footprints, and no others.
-    streaming.purchased.select_footprints([], rows)
+    streaming.stack.select_footprints([], rows)
     assert layer.selected == [12]
     # A selection that changes nothing on the map is not made again.
-    streaming.purchased.select_footprints([], rows)
+    streaming.stack.select_footprints([], rows)
     assert selections == [[11, 12], [12]]
 
 
@@ -1866,7 +1850,7 @@ def test_rows_listed_anew_are_selected_with_their_footprints(listed, monkeypatch
     streaming, dock = listed.streaming, listed.plugin.dock
     layer = FakeFootprints((COVERED, COVER))
     layer.selected = [10]
-    monkeypatch.setattr(imagerystream, "footprints_layer", of_purchased(layer))
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: layer)
     streaming.refresh_view_list()
     assert dock.selected == [COVERED.capture_id]
     # With no footprints layer the list's own selection is left alone.
@@ -1876,77 +1860,195 @@ def test_rows_listed_anew_are_selected_with_their_footprints(listed, monkeypatch
     assert dock.selected is None
 
 
-# --- the PlanetScope layer: a second catalogue, drawn the same way ---------------------------
+# --- two catalogues, one layer: the purchased imagery and the PlanetScope images -------------
 
+LATER = "2026-06-01T00:00:00+00:00"
+BETWEEN = "2025-06-01T00:00:00+00:00"
 #: What a requested PlanetScope image has: a visual image, and no NIR rendering.
 PLANET_ASSETS = ("visual", "thumbnail", "raw")
-#: A PlanetScope square with its pixel outline, and an earlier one wholly under it.
-SQUARE = capture(11, NEW, (-30.02, 9.98, -29.88, 10.12), gsd=3.0, assets=PLANET_ASSETS)
-EARLIER = capture(12, OLD, (-30.0, 10.0, -29.9, 10.1), gsd=3.0, assets=PLANET_ASSETS, outline=False)
-PLANETSCOPE_PATH = "v1/imagery/planetscope/catalog"
+#: A PlanetScope square newer than every purchased image, known by its box; and an
+#: earlier one wholly under the purchased image's pixel outline.
+SQUARE = capture(
+    11,
+    LATER,
+    (-30.02, 9.98, -29.88, 10.12),
+    gsd=3.0,
+    assets=PLANET_ASSETS,
+    outline=False,
+    source="planetscope",
+)
+EARLIER = capture(
+    12,
+    BETWEEN,
+    (-30.0, 10.0, -29.9, 10.1),
+    gsd=3.0,
+    assets=PLANET_ASSETS,
+    outline=False,
+    source="planetscope",
+)
 
 
 @pytest.fixture
 def both(combined):
-    """The purchased layer of ``combined``, and the PlanetScope layer with two images."""
-    planetscope = combined.streaming.planetscope
-    planetscope._records = (EARLIER, SQUARE)
-    planetscope._rebuild_index()
+    """The stack of ``combined`` with two PlanetScope images beside the purchased two."""
+    stack = combined.streaming.stack
+    stack._records = (COVERED, COVER, EARLIER, SQUARE)
+    stack._rebuild_index()
     return combined
 
 
-def _generations(streaming) -> tuple[int, int]:
-    return streaming.purchased._generation, streaming.planetscope._generation
-
-
-def _planet_tile(streaming, asset: str = "visual") -> rules.TileRef:
+def _centre_tile(streaming, asset: str = "visual") -> rules.TileRef:
     z, x, y = tile_at(-29.95, 10.05)
-    return rules.TileRef(asset, streaming.planetscope._generation, z, x, y, rules.PLANETSCOPE.key)
+    return rules.TileRef(asset, streaming.stack._generation, z, x, y)
 
 
-def _planetscope_layer():
-    return SimpleNamespace(
-        customProperty=lambda name, default=None: (
-            "visual" if name == rules.PLANETSCOPE.mosaic_property else default
-        ),
-        id=lambda: "combined-planetscope",
-        name=lambda: "CVI PlanetScope · Visual",
-    )
-
-
-def test_each_layer_starts_from_its_own_catalogue(both):
+def test_planetscope_images_start_off_in_the_one_stack(both):
     streaming = both.streaming
-    assert streaming.stacks == (streaming.purchased, streaming.planetscope)
-    assert streaming.purchased._covered == {COVERED.capture_id}
-    # The same rules: the earlier square, wholly under the newer one, starts off.
-    assert streaming.planetscope._covered == {EARLIER.capture_id}
-    # An image of one catalogue is never over or under an image of the other.
-    assert set(streaming.purchased._states) == {COVERED.capture_id, COVER.capture_id}
-    assert set(streaming.planetscope._states) == {EARLIER.capture_id, SQUARE.capture_id}
+    stack = streaming.stack
+    assert [record.capture_id for record in stack._drawn] == [
+        SQUARE.capture_id,
+        COVER.capture_id,
+        EARLIER.capture_id,
+        COVERED.capture_id,
+    ]
+    # The newest image of all is a PlanetScope one: off until ticked, and not fetched.
+    assert stack._waiting == {SQUARE.capture_id}
+    # One wholly under the purchased image's outline is covered like any other.
+    assert stack._covered == {COVERED.capture_id, EARLIER.capture_id}
+    assert stack._index.hidden == {SQUARE.capture_id, EARLIER.capture_id, COVERED.capture_id}
+    assert streaming._render_tile(_centre_tile(streaming)) == b"PNG"
+    assert both.read == [COVER.capture_id]
+    assert "1 PlanetScope image(s) start off" in stack._waiting_text()
+    assert "2 image(s) wholly under newer images start off" in stack._covered_text()
 
 
-def test_the_planetscope_layer_reads_the_planetscope_catalogue(combined, monkeypatch):
-    streaming = combined.streaming
+def test_a_ticked_planetscope_image_is_drawn_in_the_same_layer(both):
+    streaming = both.streaming
+    stack = streaming.stack
+    scope = imagerystream._PROJECT_SCOPE
     _sign_in(streaming)
-    asked: list[str] = []
+    streaming._view_centre = lambda: (-29.95, 10.05)
+    assert streaming._capture_in_view(_combined_layer()).stac_id == COVER.stac_id
+    generation = stack._generation
+    stack.set_image_shown(SQUARE.capture_id, True)
+    assert stack._generation == generation + 1
+    assert stack._waiting == frozenset() and stack._shown == {SQUARE.capture_id}
+    # Kept with the project, under the same entries as every other choice.
+    assert both.project.entries[(scope, rules.SHOWN_KEY)] == SQUARE.capture_id
+    # Drawn over the purchased image, which its box does not hide: both are read.
+    streaming._render_tile(_centre_tile(streaming))
+    assert both.read == [COVER.capture_id, SQUARE.capture_id]
+    # A label drawn there takes the date of the image on top, of either kind.
+    assert streaming._capture_in_view(_combined_layer()).stac_id == SQUARE.stac_id
+    # It has no NIR image: the NIR layer draws the purchased one, and dates by it.
+    both.read.clear()
+    streaming._render_tile(_centre_tile(streaming, "nir"))
+    assert both.read == [COVER.capture_id]
+    assert streaming._capture_in_view(_combined_layer("nir")).stac_id == COVER.stac_id
+    # Unticked, it is as the layer leaves it by itself: no choice is kept.
+    stack.set_image_shown(SQUARE.capture_id, False)
+    assert stack._shown == set() and stack._hidden == set()
+    assert both.project.entries[(scope, rules.SHOWN_KEY)] == ""
+    assert stack._waiting == {SQUARE.capture_id}
+
+
+def test_a_planetscope_image_ticked_under_a_purchased_one_is_on_though_covered(both):
+    stack = both.streaming.stack
+    stack.set_image_shown(EARLIER.capture_id, True)
+    assert stack._shown == {EARLIER.capture_id}
+    assert stack._index.chosen == {EARLIER.capture_id}
+    assert stack._covered == {COVERED.capture_id}
+    # Read under the image that hides it, as a purchased image turned on would be.
+    both.streaming._render_tile(_centre_tile(both.streaming))
+    assert both.read == [EARLIER.capture_id, COVER.capture_id]
+
+
+def test_show_all_and_reset_reach_the_planetscope_images(both):
+    stack = both.streaming.stack
+    stack.show_all()
+    # Every image is on; only those the layer would leave off by itself are remembered.
+    assert stack._shown == {COVERED.capture_id, EARLIER.capture_id, SQUARE.capture_id}
+    assert stack._waiting == frozenset() and stack._covered == frozenset()
+    assert (
+        "That includes 2 image(s) under newer images, now downloaded as you view them "
+        "and 2 PlanetScope image(s); Reset to defaults leaves them out again."
+    ) in both.messages[-1]
+    stack.reset_choices()
+    assert stack._shown == set()
+    assert stack._waiting == {SQUARE.capture_id}
+    assert "2 image(s) wholly under newer images are left out" in both.messages[-1]
+    assert "1 PlanetScope image(s) are off until ticked." in both.messages[-1]
+
+
+def test_the_one_list_holds_both_kinds_of_image(both):
+    streaming = both.streaming
+    dock = both.plugin.dock = FakeDock()
+    streaming._canvas_bbox = lambda quiet=False: VIEW
+    streaming.refresh_view_list()
+    assert dock.ids() == [
+        SQUARE.capture_id,
+        COVER.capture_id,
+        EARLIER.capture_id,
+        COVERED.capture_id,
+    ]
+    assert [row.state for row in dock.rows] == ["starts-off", "shown", "covered", "covered"]
+    assert [row.ticked for row in dock.rows] == [False, True, False, False]
+    assert "PlanetScope" in dock.rows[0].text and "PlanetScope" not in dock.rows[1].text
+    assert dock.note == "4 image(s) in view, top first."
+    # Dragged under the purchased image, a ticked square is drawn in that order.
+    streaming.stack.set_image_shown(SQUARE.capture_id, True)
+    streaming.stack.set_order(
+        [COVER.capture_id, SQUARE.capture_id, EARLIER.capture_id, COVERED.capture_id]
+    )
+    assert dock.ids()[:2] == [COVER.capture_id, SQUARE.capture_id]
+    assert [row.state for row in dock.rows][:2] == ["shown", "shown-covered"]
+
+
+def _two_catalogues(combined, monkeypatch, purchased, planetscope) -> SimpleNamespace:
+    """Serve the two catalogues from ``served``, whose lists of features, or an error to
+    fail with, a test may change between reads. Tasks run at once."""
+    _sign_in(combined.streaming)
+    served = SimpleNamespace(purchased=purchased, planetscope=planetscope, asked=[])
 
     def fetch(_base_url, path, _authcfg, _feedback, *, offset, limit):
-        asked.append(path)
-        listed = [feature(11, NEW, (-30.02, 9.98, -29.88, 10.12), gsd=3.0, assets=PLANET_ASSETS)]
-        return {"features": listed, "next_offset": None, "numberMatched": 1}
+        served.asked.append(path)
+        listed = served.planetscope if path == PLANETSCOPE_PATH else served.purchased
+        if isinstance(listed, Exception):
+            raise listed
+        return {"features": list(listed), "next_offset": None, "numberMatched": len(listed)}
 
     monkeypatch.setattr(imagerystream.client, "fetch_imagery_catalog", fetch)
     feedback = SimpleNamespace(isCanceled=lambda: False)
     combined.plugin._run_read_task = lambda _name, work, done: done(work(feedback))
-    before = _generations(streaming)
-    streaming.planetscope._load_catalog()
-    assert asked == [PLANETSCOPE_PATH]
-    assert [record.capture_id for record in streaming.planetscope._records] == [SQUARE.capture_id]
-    # The purchased imagery is as it was read, and as it was drawn.
-    assert streaming.purchased._records == (COVERED, COVER)
-    assert _generations(streaming) == (before[0], before[1] + 1)
-    streaming.purchased._load_catalog()
-    assert asked == [PLANETSCOPE_PATH, "/v1/imagery/catalog"]
+    return served
+
+
+BOUGHT = [
+    feature(2, NEW, (-30.05, 9.95, -29.85, 10.15)),
+    feature(1, OLD, (-30.0, 10.0, -29.9, 10.1), outline=False),
+]
+REQUESTED = [
+    feature(11, LATER, (-30.02, 9.98, -29.88, 10.12), gsd=3.0, assets=PLANET_ASSETS, outline=False)
+]
+
+
+def test_both_catalogues_are_read_into_one(combined, monkeypatch):
+    streaming = combined.streaming
+    stack = streaming.stack
+    # An image both catalogues list is the purchased imagery's: drawn by itself.
+    twice = feature(2, NEW, (-30.05, 9.95, -29.85, 10.15))
+    served = _two_catalogues(combined, monkeypatch, BOUGHT, [*REQUESTED, twice])
+    generation = stack._generation
+    stack._load_catalog()
+    assert served.asked == ["/v1/imagery/catalog", PLANETSCOPE_PATH]
+    assert [(record.capture_id, record.source) for record in stack._records] == [
+        (COVER.capture_id, "purchased"),
+        (COVERED.capture_id, "purchased"),
+        (SQUARE.capture_id, "planetscope"),
+    ]
+    assert stack._waiting == {SQUARE.capture_id} and stack._covered == {COVERED.capture_id}
+    assert stack._generation == generation + 1
+    assert combined.messages == []
 
 
 def test_the_planetscope_catalogue_path_is_a_setting_of_its_own(combined):
@@ -1956,282 +2058,215 @@ def test_the_planetscope_catalogue_path_is_a_setting_of_its_own(combined):
     assert identity.catalog(rules.PLANETSCOPE) == "/elsewhere/planetscope"
 
 
-def test_a_tile_is_drawn_from_the_catalogue_its_address_names(both):
-    streaming = both.streaming
-    assert streaming._render_tile(_planet_tile(streaming)) == b"PNG"
-    # The newer square only: the earlier one under it is off, and never fetched.
-    assert both.read == [SQUARE.capture_id]
-    both.read.clear()
-    z, x, y = tile_at(-29.95, 10.05)
-    purchased = rules.TileRef("visual", streaming.purchased._generation, z, x, y)
-    assert streaming._render_tile(purchased) == b"PNG"
-    assert both.read == [COVER.capture_id]
-    both.read.clear()
-    # PlanetScope images have no NIR rendering, and a catalogue nobody knows has no tiles.
-    assert streaming._render_tile(_planet_tile(streaming, "nir")) == b"EMPTY"
-    unknown = rules.TileRef("visual", 1, z, x, y, "another")
-    assert streaming._render_tile(unknown) == b"EMPTY"
-    assert both.read == []
-
-
-def test_a_choice_in_one_layer_does_not_draw_the_other_again(both):
-    streaming = both.streaming
-    scope = imagerystream._PROJECT_SCOPE
-    before = _generations(streaming)
-    streaming.planetscope.set_image_shown(EARLIER.capture_id, True)
-    assert _generations(streaming) == (before[0], before[1] + 1)
-    assert streaming.planetscope._covered == frozenset()
-    assert streaming.purchased._covered == {COVERED.capture_id}
-    # Kept in the project under the PlanetScope layer's own entries.
-    entries = both.project.entries
-    assert entries[(scope, rules.PLANETSCOPE.shown_key)] == EARLIER.capture_id
-    assert (scope, rules.PURCHASED.shown_key) not in entries
-    # And the other way about.
-    before = _generations(streaming)
-    streaming.purchased.hide_images([COVER.capture_id])
-    assert _generations(streaming) == (before[0] + 1, before[1])
-    assert entries[(scope, rules.PURCHASED.hidden_key)] == COVER.capture_id
-    assert entries[(scope, rules.PLANETSCOPE.hidden_key)] == ""
-    assert "imagery layer" in both.messages[-1]
-
-
-def test_each_layers_choices_come_back_with_the_project(both):
-    streaming = both.streaming
-    streaming.planetscope.set_image_shown(EARLIER.capture_id, True)
-    streaming.planetscope.set_order([EARLIER.capture_id, SQUARE.capture_id])
-    again = imagerystream.ImageryStreaming(both.plugin)
-    again._cover_factory = lambda: boxes_cover
-    again.purchased._records = (COVERED, COVER)
-    again.planetscope._records = (EARLIER, SQUARE)
-    again.on_project_read()
-    assert again.planetscope._order == [EARLIER.capture_id, SQUARE.capture_id]
-    assert [record.capture_id for record in again.planetscope._drawn] == [
-        EARLIER.capture_id,
+def test_the_purchased_imagery_is_shown_when_the_planetscope_images_cannot_be_listed(
+    combined, monkeypatch
+):
+    """A server from before it had them, say. The rest is drawn, and a warning says so:
+    once, not at every read."""
+    stack = combined.streaming.stack
+    gone = BackendError("HTTP 404: Not Found", status=404)
+    served = _two_catalogues(combined, monkeypatch, BOUGHT, gone)
+    stack._records = None
+    stack._load_catalog()
+    assert [record.capture_id for record in stack._records] == [
+        COVER.capture_id,
+        COVERED.capture_id,
+    ]
+    (warning,) = combined.messages
+    assert "The PlanetScope images could not be listed (HTTP 404: Not Found)." in warning
+    assert "as last read" not in warning
+    stack._load_catalog()
+    assert len(combined.messages) == 1
+    # Listed once, they stand as last read when a later read of them fails.
+    served.planetscope = REQUESTED
+    stack._load_catalog()
+    assert SQUARE.capture_id in {record.capture_id for record in stack._records}
+    served.planetscope = BackendError("Request failed: timed out")
+    served.purchased = BOUGHT[:1]
+    stack._load_catalog()
+    assert [record.capture_id for record in stack._records] == [
+        COVER.capture_id,
         SQUARE.capture_id,
     ]
-    # Nothing of it reached the purchased imagery's choices.
-    assert again.purchased._order == [] and again.purchased._shown == set()
-    assert again.purchased._covered == {COVERED.capture_id}
-    # A new project forgets both layers' choices.
-    again.on_project_cleared()
-    assert again.planetscope._order == [] and again.planetscope._shown == set()
-    assert again.planetscope._covered == {EARLIER.capture_id}
-
-
-def test_an_image_refused_in_one_layer_leaves_the_other_as_drawn(both):
-    streaming = both.streaming
-    _sign_in(streaming)
-    before = _generations(streaming)
-    streaming._on_problem(SQUARE.capture_id, "visual", 403, "refused")
-    streaming._rebuild_changed()
-    assert _generations(streaming) == (before[0], before[1] + 1)
-    assert SQUARE.capture_id in streaming.planetscope._index.hidden
-    # What the refused image covered is drawn instead.
-    assert streaming.planetscope._covered == frozenset()
-    assert SQUARE.capture_id not in streaming.purchased._index.hidden
-
-
-def test_an_image_tried_again_draws_only_its_own_layer_again(both):
-    streaming = both.streaming
-    _sign_in(streaming)
-    _relay_to(streaming)
-    both.broken.add(SQUARE.capture_id)
-    streaming._render_tile(_planet_tile(streaming))
-    assert streaming._failing == {SQUARE.capture_id}
-    streaming._rebuild_changed()
-    # Until it can be read, the square under it is drawn.
-    assert streaming._render_tile(_planet_tile(streaming)) == b"PNG"
-    assert both.read == [EARLIER.capture_id]
-    before = _generations(streaming)
-    both.broken.clear()
-    _retry(both)
-    assert _generations(streaming) == (before[0], before[1] + 1)
-    both.read.clear()
-    streaming._render_tile(_planet_tile(streaming))
-    assert both.read == [SQUARE.capture_id]
-
-
-def _count_rebuilds(stack) -> list[int]:
-    """One entry for each time the stack is worked out again from here on."""
-    rebuilt: list[int] = []
-    rebuild = stack._rebuild_index
-    stack._rebuild_index = lambda *args, **kwargs: (rebuilt.append(1), rebuild(*args, **kwargs))[1]
-    return rebuilt
-
-
-def test_an_image_of_one_catalogue_does_not_work_the_others_stack_out_again(both, monkeypatch):
-    """Working a stack out writes every footprint of it and fills its list again: not
-    for an image of the other catalogue, of which nothing in it depends."""
-    streaming = both.streaming
-    _sign_in(streaming)
-    purchased = _count_rebuilds(streaming.purchased)
-    planetscope = _count_rebuilds(streaming.planetscope)
-
-    def rebuilt() -> tuple[int, int]:
-        return len(purchased), len(planetscope)
-
-    # A PlanetScope image that cannot be read: the square under it is drawn meanwhile.
-    streaming._on_undrawn(SQUARE.capture_id)
-    streaming._rebuild_changed()
-    assert rebuilt() == (0, 1)
-    assert streaming.planetscope._covered == frozenset()
-    # Tried again when its wait is over.
-    _retry(both)
-    assert rebuilt() == (0, 2)
-    assert streaming.planetscope._covered == {EARLIER.capture_id}
-    # With nothing reported since, there is nothing to work out.
-    streaming._rebuild_changed()
-    assert rebuilt() == (0, 2)
-    # Refused.
-    streaming._on_problem(SQUARE.capture_id, "visual", 403, "refused")
-    streaming._rebuild_changed()
-    assert rebuilt() == (0, 3)
-    assert SQUARE.capture_id in streaming.planetscope._index.hidden
-    # Failing when the sign-in is renewed, and every image is tried afresh.
-    streaming._on_undrawn(EARLIER.capture_id)
-    streaming._rebuild_changed()
-    assert rebuilt() == (0, 4)
-    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args, **_kwargs: [object()])
-    monkeypatch.setattr(imagerystream, "_forget_gdal", lambda prefix, **_kwargs: None)
-    streaming.ensure_started = lambda: streaming._proxy
-    for stack in streaming.stacks:
-        stack._refresh_mosaic_layers = lambda: None
-    streaming.reconnect_layers()
-    assert streaming._failing == frozenset() and rebuilt() == (0, 5)
-    # And the other way about: an image of the purchased imagery.
-    streaming._on_undrawn(COVER.capture_id)
-    streaming._rebuild_changed()
-    assert rebuilt() == (1, 5)
-    _retry(both)
-    assert rebuilt() == (2, 5)
-
-
-def test_a_label_over_the_planetscope_layer_takes_the_date_of_its_image(both):
-    streaming = both.streaming
-    _sign_in(streaming)
-    streaming._view_centre = lambda: (-29.95, 10.05)
-    found = streaming._capture_in_view(_planetscope_layer())
-    assert found.stac_id == SQUARE.stac_id
-    assert found.layer_id == "combined-planetscope"
-    assert streaming._capture_in_view(_combined_layer()).stac_id == COVER.stac_id
-    # Turned off, the square under it is the one drawn there.
-    streaming.planetscope.set_image_shown(SQUARE.capture_id, False)
-    assert streaming._capture_in_view(_planetscope_layer()).stac_id == EARLIER.stac_id
-    # A layer that is neither catalogue's combined layer has no image to name.
-    other = SimpleNamespace(customProperty=lambda _name, default=None: default)
-    assert streaming._capture_in_view(other) is None
-
-
-def test_each_layer_has_its_own_list_in_the_panel(both):
-    streaming = both.streaming
-    dock = both.plugin.dock = FakeDock()
-    streaming._canvas_bbox = lambda quiet=False: VIEW
-    streaming.refresh_view_list()
-    assert dock.ids() == [COVER.capture_id, COVERED.capture_id]
-    assert dock.planetscope.ids() == [SQUARE.capture_id, EARLIER.capture_id]
-    assert [row.state for row in dock.planetscope.rows] == ["shown", "covered"]
-    assert "PlanetScope layer" in dock.planetscope.rows[0].tooltip
-    # Before its catalogue is read, the section says how to get the list.
-    streaming.planetscope._records = None
-    streaming.refresh_view_list()
-    assert dock.planetscope.rows == []
-    assert "PlanetScope footprints" in dock.planetscope.note
-    assert dock.ids() == [COVER.capture_id, COVERED.capture_id]
-
-
-def test_footprints_selected_on_the_map_select_rows_of_their_own_list(both, monkeypatch):
-    streaming = both.streaming
-    dock = both.plugin.dock = FakeDock()
-    streaming._canvas_bbox = lambda quiet=False: VIEW
-    purchased = FakeFootprints((COVERED, COVER))
-    planet = FakeFootprints((EARLIER, SQUARE))
-    planet.id = lambda: "planetscope-footprints"
-
-    def footprints(_project=None, catalogue=rules.PURCHASED):
-        return purchased if catalogue is rules.PURCHASED else planet
-
-    monkeypatch.setattr(imagerystream, "footprints_layer", footprints)
-    planet.selected = [11]
-    streaming._map_selection_changed(planet)
-    assert dock.planetscope.selected == [SQUARE.capture_id]
-    assert dock.selected is None
-    # A row selected in the PlanetScope list selects its footprint, and only there.
-    streaming.planetscope.select_footprints(
-        [EARLIER.capture_id], [SQUARE.capture_id, EARLIER.capture_id]
+    # Asked for by somebody, the read says what it could not list every time.
+    filled = SimpleNamespace(name=lambda: "Imagery footprints")
+    stack._fill_footprints = lambda _records: filled
+    stack.show_footprints()
+    assert (
+        "Showing 2 imagery footprint(s) in 'Imagery footprints', 1 of them PlanetScope."
+        in (combined.messages[-1])
     )
-    assert planet.selected == [10] and purchased.selected == []
+    assert (
+        "could not be listed (Request failed: timed out). They are shown as last read."
+        in (combined.messages[-1])
+    )
+    # Another account's catalog is its own: nothing of the last one's stands for it.
+    stack._forget_account()
+    stack._load_catalog()
+    assert [record.capture_id for record in stack._records] == [COVER.capture_id]
 
 
-def test_the_planetscope_layer_is_added_under_its_own_name_and_address(both, monkeypatch):
+def test_a_read_fails_whole_without_the_purchased_imagery_or_a_sign_in(combined, monkeypatch):
+    stack = combined.streaming.stack
+    served = _two_catalogues(combined, monkeypatch, BackendError("HTTP 500", status=500), [])
+    with pytest.raises(BackendError):
+        stack._load_catalog()
+    assert served.asked == ["/v1/imagery/catalog"]
+    # A sign-in that ran out is the read task's to renew, whichever catalogue said so.
+    served.purchased, served.planetscope = BOUGHT, BackendError("HTTP 401", status=401)
+    with pytest.raises(BackendError):
+        stack._load_catalog()
+    assert stack._records == (COVERED, COVER)
+
+
+def test_an_image_no_catalog_lists_does_not_work_the_stack_out_again(both):
+    """One opened by itself for analysis, refused: nothing of the stack depends on it."""
     streaming = both.streaming
-    created: list = []
-
-    class FakeUri:
-        def __init__(self) -> None:
-            self.params: dict = {}
-
-        def setParam(self, key, value):  # noqa: N802
-            self.params[key] = value
-
-        def encodedUri(self):  # noqa: N802
-            return "&".join(f"{key}={value}" for key, value in self.params.items()).encode()
-
-    class FakeRaster:
-        def __init__(self, source, name, provider):
-            self.made = (source, name, provider)
-            self.properties: dict = {}
-            created.append(self)
-
-        def isValid(self):  # noqa: N802
-            return True
-
-        def name(self):
-            return self.made[1]
-
-        def setCustomProperty(self, key, value):  # noqa: N802
-            self.properties[key] = value
-
-        def customProperty(self, key, default=None):  # noqa: N802
-            return self.properties.get(key, default)
-
-        def setScaleBasedVisibility(self, _on):  # noqa: N802
-            pass
-
-        def setMinimumScale(self, _scale):  # noqa: N802
-            pass
-
-    monkeypatch.setattr(imagerystream, "QgsDataSourceUri", FakeUri)
-    monkeypatch.setattr(imagerystream, "QgsRasterLayer", FakeRaster)
-    streaming.ensure_started = lambda: streaming._proxy
-    # Not signed in: nothing is added, and the message says why.
-    streaming.planetscope.add_layer()
-    assert created == [] and "Sign in first" in both.messages[-1]
     _sign_in(streaming)
-    loads: list[dict] = []
-
-    def load(then=None, **kwargs):
-        loads.append(kwargs)
-        if then is not None:
-            then()
-
-    streaming.planetscope._load_catalog = load
-    streaming.planetscope.add_layer()
-    # The footprints first, as for the purchased imagery: they say where the images are.
-    assert loads == [{"footprints": True}]
-    (layer,) = created
-    source, name, provider = layer.made
-    assert name == "CVI PlanetScope · Visual" and provider == "wms"
-    generation = streaming.planetscope._generation
-    assert f"/cvi-imagery/mosaic-planetscope/visual/g{generation}/" in source
-    assert layer.properties == {rules.PLANETSCOPE.mosaic_property: "visual"}
-    # It is not one of the purchased imagery's layers, to this plugin or an earlier one.
-    assert imagerystream._mosaic_asset(layer) == ""
-    assert imagerystream._mosaic_asset(layer, rules.PLANETSCOPE) == "visual"
-    assert "CVI PlanetScope · Visual" in both.messages[-1]
-    assert "PlanetScope section" in both.messages[-1]
+    rebuilt: list[int] = []
+    rebuild = streaming.stack._rebuild_index
+    streaming.stack._rebuild_index = lambda *args, **kwargs: (
+        rebuilt.append(1),
+        rebuild(*args, **kwargs),
+    )[1]
+    streaming._on_problem(REF.capture_id, "analysis", 403, "refused")
+    streaming._rebuild_changed()
+    assert rebuilt == []
+    # An image of either catalogue does.
+    generation = streaming.stack._generation
+    streaming._on_problem(COVER.capture_id, "visual", 403, "refused")
+    streaming._rebuild_changed()
+    assert rebuilt == [1] and streaming.stack._generation == generation + 1
+    # What the refused image covered is drawn instead; the PlanetScope one stays off.
+    assert streaming.stack._covered == frozenset()
+    assert EARLIER.capture_id in streaming.stack._index.hidden
 
 
-def test_a_new_combined_layer_goes_under_the_layers_of_the_catalogues_over_it():
+# --- one footprints layer ----------------------------------------------------------------------
+
+
+class FakeScratchLayer:
+    """A memory layer, as far as filling the footprints goes."""
+
+    #: Every one made, in order: a test empties it first.
+    made: ClassVar[list[FakeScratchLayer]] = []
+
+    def __init__(self, uri, name, _provider) -> None:
+        self._name = name
+        self._names = [
+            part.split("=")[1].split(":")[0] for part in uri.split("&") if part.startswith("field=")
+        ]
+        self.properties: dict = {}
+        self.rows: list[list] = []
+        FakeScratchLayer.made.append(self)
+
+    def id(self):
+        return f"footprints-{FakeScratchLayer.made.index(self)}"
+
+    def name(self):
+        return self._name
+
+    def fields(self):
+        names = self._names
+        return SimpleNamespace(indexOf=lambda name: names.index(name) if name in names else -1)
+
+    def setCustomProperty(self, key, value):  # noqa: N802
+        self.properties[key] = value
+
+    def dataProvider(self):  # noqa: N802
+        return SimpleNamespace(
+            truncate=self.rows.clear,
+            addFeatures=lambda features: self.rows.extend(f.attributes for f in features),
+        )
+
+    def updateExtents(self):  # noqa: N802
+        pass
+
+    def setReadOnly(self, _on):  # noqa: N802
+        pass
+
+    def triggerRepaint(self):  # noqa: N802
+        pass
+
+
+class FakeNewFeature:
+    def __init__(self, _fields) -> None:
+        self.attributes: list = []
+
+    def setAttributes(self, values):  # noqa: N802
+        self.attributes = list(values)
+
+    def setGeometry(self, _geometry):  # noqa: N802
+        pass
+
+
+def test_one_footprints_layer_says_which_catalogue_lists_each_image(both, monkeypatch):
+    stack = both.streaming.stack
+    FakeScratchLayer.made = []
+    current: list = [None]
+    styled: list = []
+    monkeypatch.setattr(imagerystream, "QgsVectorLayer", FakeScratchLayer)
+    monkeypatch.setattr(imagerystream, "QgsFeature", FakeNewFeature)
+    monkeypatch.setattr(imagerystream, "QgsGeometry", SimpleNamespace(fromWkt=lambda wkt: wkt))
+    monkeypatch.setattr(imagerystream, "_style_footprints", styled.append)
+    monkeypatch.setattr(imagerystream, "footprints_layer", lambda *_args: current[0])
+    layer = stack._fill_footprints(stack._records)
+    assert layer.name() == "Imagery footprints" and styled == [layer]
+    assert layer.properties[rules.FOOTPRINTS_PROPERTY] is True
+    names = [name for name, _kind in imagerystream._FOOTPRINT_FIELDS]
+    assert names[-2:] == ["shown", "source"]
+    by_id = {row[0]: dict(zip(names, row, strict=True)) for row in layer.rows}
+    assert {cid: row["source"] for cid, row in by_id.items()} == {
+        COVERED.capture_id: "purchased",
+        COVER.capture_id: "purchased",
+        EARLIER.capture_id: "planetscope",
+        SQUARE.capture_id: "planetscope",
+    }
+    # Grey for an image that is not drawn, of either kind.
+    assert {cid: row["shown"] for cid, row in by_id.items()} == {
+        COVERED.capture_id: 0,
+        COVER.capture_id: 1,
+        EARLIER.capture_id: 0,
+        SQUARE.capture_id: 0,
+    }
+    # Filled again, the same layer is; one from before it had the column is replaced.
+    current[0] = layer
+    assert stack._fill_footprints(stack._records) is layer and both.project.removed == []
+    layer._names.remove("source")
+    again = stack._fill_footprints(stack._records)
+    assert again is not layer and both.project.removed == [layer.id()]
+    assert len(again.rows) == 4 and styled == [layer, again]
+
+
+def test_a_footprint_is_coloured_by_its_catalogue_unless_its_image_is_left_out():
+    colour = imagerystream._footprint_colour()
+    assert colour == (
+        "if(coalesce(\"shown\", 1) = 0, '150,150,150,255', "
+        f"if(\"source\" = 'planetscope', '{rules.PLANETSCOPE.colour}', "
+        f"'{rules.PURCHASED.colour}'))"
+    )
+
+
+def test_a_selected_footprint_is_read_back_with_its_catalogue():
+    row = {
+        "capture_id": SQUARE.capture_id,
+        "stac_id": "scene-11",
+        "title": "Square",
+        "acquired_utc": LATER,
+        "supplier": "",
+        "platform": "",
+        "gsd_m": 3.0,
+        "assets": "visual",
+        "source": "planetscope",
+    }
+    record = imagerystream._record_from_feature(row)
+    assert (record.source, record.starts_off, record.assets) == ("planetscope", True, ("visual",))
+    # A footprints layer from before it had the column holds purchased images only.
+    del row["source"]
+    assert imagerystream._record_from_feature(row).source == "purchased"
+
+
+def test_a_single_image_is_added_under_the_footprints_layer():
     from qgis.core import QgsLayerTreeLayer
 
     def node(properties: dict):
@@ -2242,25 +2277,100 @@ def test_a_new_combined_layer_goes_under_the_layers_of_the_catalogues_over_it():
         made.layer = lambda: layer
         return made
 
-    footprints = node({rules.PURCHASED.footprints_property: True})
-    planet_footprints = node({rules.PLANETSCOPE.footprints_property: True})
-    planet = node({rules.PLANETSCOPE.mosaic_property: "visual"})
-    purchased = node({rules.PURCHASED.mosaic_property: "visual"})
-    streamed = node({})
+    footprints = node({rules.FOOTPRINTS_PROPERTY: True})
+    mosaic = node({rules.MOSAIC_PROPERTY: "visual"})
 
-    def index(children, catalogue):
-        group = SimpleNamespace(children=lambda: list(children))
-        return imagerystream._combined_index(group, catalogue)
+    def index(children):
+        return imagerystream._first_raster_index(SimpleNamespace(children=lambda: list(children)))
 
-    # The PlanetScope layer goes right under the footprints: over the purchased imagery.
-    assert index([footprints, purchased, streamed], rules.PLANETSCOPE) == 1
-    assert index([planet_footprints, footprints, purchased], rules.PLANETSCOPE) == 2
-    # The purchased layer, added second, goes under the PlanetScope layer all the same.
-    assert index([planet_footprints, planet, streamed], rules.PURCHASED) == 2
-    assert index([footprints, planet_footprints, planet], rules.PURCHASED) == 3
-    # With no layer of the other catalogue there, as it always did.
-    assert index([footprints, streamed], rules.PURCHASED) == 1
-    assert index([], rules.PLANETSCOPE) == 0
-    # A single image's layer is still added under every footprints layer.
-    group = SimpleNamespace(children=lambda: [footprints, planet_footprints, planet])
-    assert imagerystream._first_raster_index(group) == 2
+    assert index([footprints, mosaic, node({})]) == 1
+    assert index([mosaic]) == 0 and index([]) == 0 and index([footprints]) == 1
+
+
+# --- a project saved by version 0.6.0, with the PlanetScope images in a layer of their own ----
+
+
+def _old_layer(layer_id: str, name: str, marker: str, value) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=lambda: layer_id,
+        name=lambda: name,
+        customProperty=lambda key, default=None: value if key == marker else default,
+    )
+
+
+def test_the_layers_of_the_planetscope_images_alone_are_told_from_the_one_layer(monkeypatch):
+    old_mosaic = _old_layer("old-1", "CVI PlanetScope · Visual", "cvi/planetscope_mosaic", "visual")
+    old_outlines = _old_layer("old-2", "PlanetScope footprints", "cvi/planetscope_footprints", True)
+    mosaic = _old_layer("new-1", "CVI imagery · Visual", rules.MOSAIC_PROPERTY, "visual")
+    outlines = _old_layer("new-2", "Imagery footprints", rules.FOOTPRINTS_PROPERTY, True)
+    other = SimpleNamespace(id=lambda: "other", name=lambda: "A basemap")
+    layers = {layer.id(): layer for layer in (old_mosaic, mosaic, old_outlines, outlines, other)}
+    project = SimpleNamespace(mapLayers=lambda: layers)
+    assert imagerystream.legacy_layers(project) == [old_mosaic, old_outlines]
+    assert imagerystream.mosaic_layers(project) == [mosaic]
+    assert imagerystream.footprints_layer(project) is outlines
+
+
+def test_a_project_saved_with_planetscope_layers_of_its_own_is_brought_over(both, monkeypatch):
+    streaming = both.streaming
+    stack = streaming.stack
+    scope = imagerystream._PROJECT_SCOPE
+    entries = both.project.entries
+    entries[(scope, rules.HIDDEN_KEY)] = COVER.capture_id
+    # What version 0.6.0 kept for the PlanetScope images' own layer: one ticked though
+    # covered, one unticked, and the order they were dragged into.
+    entries[(scope, "planetscope_shown")] = EARLIER.capture_id
+    entries[(scope, "planetscope_hidden")] = SQUARE.capture_id
+    entries[(scope, "planetscope_order")] = f"{EARLIER.capture_id},{SQUARE.capture_id}"
+    old = [
+        _old_layer("old-1", "CVI PlanetScope · Visual", "cvi/planetscope_mosaic", "visual"),
+        _old_layer("old-2", "PlanetScope footprints", "cvi/planetscope_footprints", True),
+    ]
+    present = list(old)
+    monkeypatch.setattr(imagerystream, "legacy_layers", lambda *_args: list(present))
+    both.project.removeMapLayers = lambda ids: (both.project.removed.extend(ids), present.clear())
+    timers: list = []
+    monkeypatch.setattr(
+        imagerystream,
+        "QTimer",
+        SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
+    )
+    streaming.on_project_read()
+    # The image ticked there stays ticked. The one unticked is off by itself now, and
+    # the order was among the PlanetScope images alone: neither is kept.
+    assert stack._shown == {EARLIER.capture_id} and stack._hidden == {COVER.capture_id}
+    assert stack._order == []
+    assert entries == {
+        (scope, rules.HIDDEN_KEY): COVER.capture_id,
+        (scope, rules.SHOWN_KEY): EARLIER.capture_id,
+        (scope, rules.ORDER_KEY): "",
+    }
+    # The layers go once the project is read, not while it is: and the panel says so.
+    assert both.project.removed == [] and both.messages == []
+    (remove,) = timers
+    remove()
+    assert both.project.removed == ["old-1", "old-2"]
+    (said,) = both.messages
+    assert "removed: CVI PlanetScope · Visual; PlanetScope footprints." in said
+    assert "start off until ticked" in said and "Click Add imagery layer" in said
+    # Read again, the project has nothing left to bring over.
+    timers.clear()
+    streaming.on_project_read()
+    remove()
+    assert timers == [] and len(both.messages) == 1 and both.project.removed == ["old-1", "old-2"]
+    assert stack._shown == {EARLIER.capture_id}
+
+
+def test_a_project_with_nothing_of_version_0_6_0_is_left_as_it_is(both, monkeypatch):
+    scope = imagerystream._PROJECT_SCOPE
+    both.project.entries[(scope, rules.SHOWN_KEY)] = COVERED.capture_id
+    timers: list = []
+    monkeypatch.setattr(
+        imagerystream,
+        "QTimer",
+        SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
+    )
+    both.streaming.on_project_read()
+    assert timers == [] and both.messages == [] and both.project.removed == []
+    # Nothing is written to a project whose choices are only read.
+    assert both.project.entries == {(scope, rules.SHOWN_KEY): COVERED.capture_id}

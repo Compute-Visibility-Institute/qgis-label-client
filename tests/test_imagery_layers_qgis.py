@@ -1,0 +1,171 @@
+"""The imagery layers in a real QGIS: one footprints layer for both catalogues, and a
+project saved by version 0.6.0 brought over.
+
+What the stubs cannot tell: whether the expression that colours a footprint parses and
+gives each catalogue its colour, whether QGIS accepts the layer and its columns, and
+whether a project really loses the layers and entries the plugin takes from it. Run
+inside the QGIS Python environment (see the README's Testing section); skipped elsewhere.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import qgis.core
+from cover_helpers import NEW, OLD, boxes_cover, capture
+from qgis_stubs import StubMeta
+
+pytestmark = pytest.mark.skipif(
+    isinstance(qgis.core.QgsGeometry, StubMeta), reason="needs a real Qt and QGIS"
+)
+
+BOUGHT = capture(1, OLD, (-30.0, 10.0, -29.9, 10.1))
+SQUARE = capture(
+    2, NEW, (-30.0, 10.0, -29.9, 10.1), gsd=3.0, assets=("visual",), source="planetscope"
+)
+SCOPE = "cvi-label-client"
+
+
+@pytest.fixture
+def imagery(qgis_app):
+    from qgis.core import QgsProject
+
+    from qgis_label_client import imagerystream
+
+    messages: list[str] = []
+    plugin = SimpleNamespace(
+        _message=lambda text, *args, **kwargs: messages.append(text),
+        _fail=messages.append,
+        dock=None,
+    )
+    project = QgsProject.instance()
+    project.clear()
+    streaming = imagerystream.ImageryStreaming(plugin)
+    streaming._cover_factory = lambda: boxes_cover
+    streaming.stack._records = (BOUGHT, SQUARE)
+    streaming.stack._rebuild_index()
+    yield SimpleNamespace(
+        streaming=streaming, stack=streaming.stack, project=project, messages=messages
+    )
+    streaming.closed = True
+    project.clear()
+
+
+def _stroke(layer) -> str:
+    from qgis.core import QgsSymbolLayer
+
+    symbol_layer = layer.renderer().symbol().symbolLayer(0)
+    return (
+        symbol_layer.dataDefinedProperties()
+        .property(QgsSymbolLayer.Property.StrokeColor)
+        .expressionString()
+    )
+
+
+def _context(layer, feature):
+    from qgis.core import QgsExpressionContext
+
+    context = QgsExpressionContext()
+    context.setFields(layer.fields())
+    context.setFeature(feature)
+    return context
+
+
+def test_one_footprints_layer_colours_each_catalogue_and_greys_what_is_not_drawn(imagery):
+    from qgis.core import QgsExpression
+
+    from qgis_label_client import imagerystream
+    from qgis_label_client.core import imagerysource as rules
+
+    stack = imagery.stack
+    stack.set_image_shown(SQUARE.capture_id, True)
+    layer = stack._fill_footprints(stack._records)
+    assert layer.isValid() and layer.name() == "Imagery footprints"
+    assert imagerystream.footprints_layer(imagery.project) is layer
+    assert [field.name() for field in layer.fields()][-2:] == ["shown", "source"]
+    expression = QgsExpression(_stroke(layer))
+    assert not expression.hasParserError(), expression.parserErrorString()
+    features = {feature["capture_id"]: feature for feature in layer.getFeatures()}
+    assert features[BOUGHT.capture_id]["source"] == "purchased"
+    assert features[SQUARE.capture_id]["source"] == "planetscope"
+
+    def colour(capture_id: str) -> str:
+        return QgsExpression(_stroke(layer)).evaluate(_context(layer, features[capture_id]))
+
+    assert colour(BOUGHT.capture_id) == rules.PURCHASED.colour
+    assert colour(SQUARE.capture_id) == rules.PLANETSCOPE.colour
+    # The map tip says which kind an outline is, for one drawn grey as much as any.
+    tip = {
+        cid: QgsExpression.replaceExpressionText(layer.mapTipTemplate(), _context(layer, found))
+        for cid, found in features.items()
+    }
+    assert "PlanetScope image" in tip[SQUARE.capture_id]
+    assert "PlanetScope" not in tip[BOUGHT.capture_id]
+    # Unticked, the square is off by itself again, and its outline grey.
+    stack.set_image_shown(SQUARE.capture_id, False)
+    features = {feature["capture_id"]: feature for feature in layer.getFeatures()}
+    assert features[SQUARE.capture_id]["shown"] == 0
+    assert colour(SQUARE.capture_id) == "150,150,150,255"
+    assert colour(BOUGHT.capture_id) == rules.PURCHASED.colour
+
+
+def test_a_footprints_layer_without_the_source_column_is_replaced(imagery):
+    from qgis.core import QgsVectorLayer
+
+    from qgis_label_client import imagerystream
+    from qgis_label_client.core import imagerysource as rules
+
+    fields = "&".join(f"field={name}:{kind}" for name, kind in imagerystream._FOOTPRINT_FIELDS[:-1])
+    old = QgsVectorLayer(f"MultiPolygon?crs=EPSG:4326&{fields}", "Imagery footprints", "memory")
+    old.setCustomProperty(rules.FOOTPRINTS_PROPERTY, True)
+    imagery.project.addMapLayer(old)
+    old_id = old.id()
+    layer = imagery.stack._fill_footprints(imagery.stack._records)
+    assert imagery.project.mapLayer(old_id) is None
+    assert layer.id() != old_id and layer.fields().indexOf("source") >= 0
+    assert layer.featureCount() == 2
+    assert imagerystream.footprints_layer(imagery.project) is layer
+
+
+def test_a_project_of_version_0_6_0_loses_its_planetscope_layers_and_entries(imagery):
+    from qgis.core import QgsRasterLayer, QgsVectorLayer
+    from qgis.PyQt.QtCore import QCoreApplication
+
+    from qgis_label_client import imagerystream
+    from qgis_label_client.core import imagerysource as rules
+
+    project, stack = imagery.project, imagery.stack
+    mosaic = QgsRasterLayer(
+        "type=xyz&url=http://127.0.0.1:9/tok/cvi-imagery/mosaic-planetscope/visual/g1/"
+        "%7Bz%7D/%7Bx%7D/%7By%7D.png&zmin=10&zmax=20",
+        "CVI PlanetScope · Visual",
+        "wms",
+    )
+    mosaic.setCustomProperty("cvi/planetscope_mosaic", "visual")
+    outlines = QgsVectorLayer("MultiPolygon?crs=EPSG:4326", "PlanetScope footprints", "memory")
+    outlines.setCustomProperty("cvi/planetscope_footprints", True)
+    kept = QgsVectorLayer("Point?crs=EPSG:4326", "Somebody's own layer", "memory")
+    for layer in (mosaic, outlines, kept):
+        project.addMapLayer(layer)
+    kept_id = kept.id()
+    project.writeEntry(SCOPE, "planetscope_shown", SQUARE.capture_id)
+    project.writeEntry(SCOPE, "planetscope_hidden", "")
+    project.writeEntry(SCOPE, "planetscope_order", "")
+    assert {layer.name() for layer in imagerystream.legacy_layers(project)} == {
+        "CVI PlanetScope · Visual",
+        "PlanetScope footprints",
+    }
+    imagery.streaming.on_project_read()
+    # The image ticked in the old layer is ticked in the one layer.
+    assert stack._shown == {SQUARE.capture_id}
+    assert project.readEntry(SCOPE, rules.SHOWN_KEY, "") == (SQUARE.capture_id, True)
+    for key in rules.LEGACY_CHOICE_KEYS:
+        assert project.readEntry(SCOPE, key, "") == ("", False)
+    # The layers go on the next turn of the event loop.
+    assert len(imagerystream.legacy_layers(project)) == 2 and imagery.messages == []
+    QCoreApplication.processEvents()
+    assert imagerystream.legacy_layers(project) == []
+    assert list(project.mapLayers()) == [kept_id]
+    (said,) = imagery.messages
+    assert "CVI PlanetScope · Visual; PlanetScope footprints" in said

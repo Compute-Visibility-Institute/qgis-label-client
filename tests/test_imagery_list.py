@@ -145,32 +145,55 @@ def test_refused_and_undrawable_images_are_marked():
     assert "No Visual or NIR image" in row.text
 
 
-def test_rows_of_the_planetscope_list_name_the_planetscope_layer():
-    planet = rules.PLANETSCOPE
-    square = named(capture(1, NEW, VIEW, gsd=3.0, assets=("visual", "thumbnail", "raw")))
-    row = imagerylist.row(square, rules.StackState(True, False), catalogue=planet)
-    assert (row.state, row.ticked) == ("shown", True)
-    assert row.text.startswith("2026-01-01 · Example Space · 3 m")
-    assert "Drawn in the PlanetScope layer." in row.tooltip
-    off = imagerylist.row(square, rules.StackState(False, False), catalogue=planet)
-    assert "Left out of the PlanetScope layer" in off.tooltip
-    # Its layer draws the visual image only: an image with nothing but NIR has no tick
-    # box there, though the purchased imagery's layer would draw it.
-    nir_only = named(capture(2, NEW, VIEW, assets=("nir",)))
-    row = imagerylist.row(nir_only, rules.StackState(True, False), catalogue=planet)
-    assert (row.state, row.checkable) == ("unavailable", False)
-    assert "No Visual image" in row.text
-    assert "The PlanetScope layer cannot draw it." in row.tooltip
-    assert "Analysis" not in row.tooltip
-    assert imagerylist.row(nir_only, rules.StackState(True, False)).state == "shown"
-    # Passed on by the list, and said before there is a list.
-    states = rules.resolve_stack([square], {}, boxes_cover, assets=planet.assets)
-    (listed,) = imagerylist.rows([square], states, catalogue=planet)
-    assert "PlanetScope layer" in listed.tooltip
-    assert imagerylist.summary(None, catalogue=planet) == (
-        "Show the PlanetScope footprints or add the PlanetScope layer to list the images in view."
+def test_a_planetscope_row_says_what_it_is_and_starts_unticked():
+    """One list for both kinds of image: a PlanetScope row is told apart by its name,
+    and is off until somebody ticks it."""
+    square = named(
+        capture(1, NEW, VIEW, gsd=3.0, assets=("visual", "thumbnail", "raw"), source="planetscope")
     )
-    assert imagerylist.summary(2, catalogue=planet) == imagerylist.summary(2)
+    assert square.starts_off and square.catalogue is rules.PLANETSCOPE
+    states = states_of([square])
+    assert states[square.capture_id] == rules.StackState(False, False, starts_off=True)
+    (row,) = imagerylist.rows([square], states)
+    assert (row.state, row.ticked, row.greyed, row.checkable) == ("starts-off", False, True, True)
+    # Named by its kind, whatever supplier the catalog records for it.
+    assert row.text.startswith("2026-01-01 · PlanetScope · 3 m")
+    assert "Off until ticked" in row.text
+    assert "PlanetScope images start off and are not downloaded." in row.tooltip
+    assert "PlanetScope image\n" in row.tooltip and "Example Space" in row.tooltip
+    # Ticked, it is drawn in the same layer as every other image.
+    ticked = states_of([square], {square.capture_id: True})
+    (row,) = imagerylist.rows([square], ticked)
+    assert (row.state, row.ticked, row.greyed) == ("shown", True, False)
+    assert "Drawn in the imagery layer." in row.tooltip
+    # Before the stack is worked out, a row is as the layer would draw it by itself.
+    assert imagerylist.row(square, None).state == "starts-off"
+    # A purchased image says nothing of the kind.
+    bought = named(capture(2, NEW, VIEW))
+    row = imagerylist.row(bought, rules.StackState(True, False))
+    assert "PlanetScope" not in row.text and "PlanetScope" not in row.tooltip
+    assert row.text.startswith("2026-01-01 · Example Space")
+
+
+def test_a_planetscope_image_under_a_newer_outline_says_it_is_covered():
+    """Covered and off for two reasons: the row gives the one a tick would not undo."""
+    cover = named(capture(2, NEW, (-30.05, 9.95, -29.85, 10.15)))
+    square = named(capture(1, OLD, VIEW, gsd=3.0, assets=("visual",), source="planetscope"))
+    states = states_of([square, cover])
+    assert states[square.capture_id] == rules.StackState(False, True, starts_off=True)
+    rows = {row.capture_id: row for row in imagerylist.rows([cover, square], states)}
+    assert rows[square.capture_id].state == "covered"
+    # Ticked all the same, it is on though covered, as a purchased image would be.
+    states = states_of([square, cover], {square.capture_id: True})
+    (row,) = imagerylist.rows([square], states)
+    assert (row.state, row.ticked) == ("shown-covered", True)
+
+
+def test_the_line_above_the_list_is_one_for_every_image():
+    assert imagerylist.summary(None) == (
+        "Show the imagery footprints or add an imagery layer to list the images in view."
+    )
+    assert imagerylist.summary(2) == "2 image(s) in view, top first."
 
 
 def test_an_image_that_could_not_be_read_says_so_while_it_is_tried_again():
