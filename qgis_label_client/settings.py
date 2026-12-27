@@ -112,6 +112,9 @@ DEFAULTS: dict[str, Any] = {
     # The imagery catalog: footprints and descriptions of every capture, newest first.
     # Metadata only; pixels are streamed separately, through signed URLs.
     "imagery_catalog_path": "v1/imagery/catalog",
+    # The PlanetScope images people requested in the web viewer. The server keeps them
+    # in a catalogue of their own, which answers as the one above does.
+    "planetscope_catalog_path": "v1/imagery/planetscope/catalog",
     # Ceiling, in MB, of the on-disk cache of streamed imagery chunks. Least recently
     # used chunks are evicted past it, and the whole cache is removed on sign-out.
     "imagery_cache_mb": 1024,

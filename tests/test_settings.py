@@ -43,6 +43,9 @@ def test_the_custom_endpoint_paths_live_under_the_backend_namespace():
     """
     assert DEFAULTS["class_registry_path"] == "v1/classes"
     assert DEFAULTS["signed_urls_path"] == "v1/imagery/signed-urls"
+    # One catalogue for the purchased imagery and one for the PlanetScope images.
+    assert DEFAULTS["imagery_catalog_path"] == "v1/imagery/catalog"
+    assert DEFAULTS["planetscope_catalog_path"] == "v1/imagery/planetscope/catalog"
 
 
 def test_defaults_are_returned_when_nothing_is_stored():

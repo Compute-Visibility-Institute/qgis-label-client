@@ -138,6 +138,44 @@ def test_an_unparseable_stamp_is_ignored_rather_than_raised() -> None:
     assert current_stack(project).top_dated().captured_at == APRIL
 
 
+def test_a_combined_layer_of_either_catalogue_is_asked_which_image_it_draws(monkeypatch) -> None:
+    """One layer draws many images, each with its own date: the stream says which one is
+    under the view, for the purchased imagery's layer and for the PlanetScope layer."""
+    from qgis_label_client import validtime
+    from qgis_label_client.core.imagerysource import PLANETSCOPE, PURCHASED
+    from qgis_label_client.core.validtime import CaptureRef
+
+    planet = FakeLayer("planet", "CVI PlanetScope · Visual")
+    planet.properties[PLANETSCOPE.mosaic_property] = "visual"
+    purchased = FakeLayer("purchased", "CVI imagery · Visual")
+    purchased.properties[PURCHASED.mosaic_property] = "visual"
+    dates = {"planet": OCTOBER, "purchased": APRIL}
+    asked: list[str] = []
+
+    def resolver(layer):
+        asked.append(layer.id())
+        return CaptureRef(
+            layer_id=layer.id(),
+            layer_name=layer.name(),
+            captured_at=dates[layer.id()],
+            capture_id=f"{layer.id()}:visual",
+        )
+
+    monkeypatch.setattr(validtime, "_mosaic_resolver", resolver)
+    # The PlanetScope layer on top: a label drawn over it gets its image's date.
+    stack = current_stack(FakeProject([FakeNode(planet), FakeNode(purchased)]))
+    assert asked == ["planet", "purchased"]
+    assert stack.top_dated().captured_at == OCTOBER
+    # Unchecked, it does not vote, and is not asked.
+    asked.clear()
+    stack = current_stack(FakeProject([FakeNode(planet, visible=False), FakeNode(purchased)]))
+    assert asked == ["purchased"]
+    assert stack.top_dated().captured_at == APRIL
+    # With the plugin's stream gone the layer has no image to name, and carries no date.
+    monkeypatch.setattr(validtime, "_mosaic_resolver", None)
+    assert current_stack(FakeProject([FakeNode(planet)])).layers == ()
+
+
 def test_an_empty_project_is_not_an_error() -> None:
     assert current_stack(FakeProject([])).layers == ()
 

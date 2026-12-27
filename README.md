@@ -587,6 +587,54 @@ The local server answers only requests carrying a random per-session token, and 
 projects store a portable source without the port or token. Stream imagery adds at most
 20 selected footprints at once.
 
+### PlanetScope images
+
+The **PlanetScope · 3 m** section of the panel shows the PlanetScope images people
+requested in the web viewer (labeling-platform, `docs/planet-requests.md`): about 3 m to
+a pixel, one small square each. They are kept apart from the purchased imagery, as on
+the server and in the web viewer: their own catalogue, their own layer, their own list.
+The plugin draws them the same way and by the same rules as the purchased imagery
+above. Images are requested in the web viewer, not here.
+
+- **Show PlanetScope footprints** adds a *PlanetScope footprints* layer to the *CVI
+  imagery* group, outlined in blue where the purchased imagery's are orange. Click it
+  again after a new request is delivered: the catalogue is read when the button is
+  clicked and when a project holding one of these layers is opened.
+- **Add PlanetScope layer** adds one layer, *CVI PlanetScope · Visual*, that draws every
+  PlanetScope image you can access, tile by tile for the view, from the same zoom
+  inwards. It is added **over** the purchased imagery's layer, whichever was added
+  first: a 3 m image under a sharper one would never show. After that the Layers panel
+  decides: untick the layer, or drag it down, to see the purchased imagery. An image of
+  one layer never covers or hides an image of the other. There is one rendering:
+  PlanetScope images have no NIR or analysis image here.
+- **Newer images draw on top, and an image wholly under newer ones starts off**, by the
+  rules above. An image the platform imported with a pixel outline (from
+  labeling-platform#106 on) can cover; one known only by its box never does. Either
+  way, where a square was requested more than once the newest date is the one you see:
+  untick it to see the one before.
+- **Images in view** lists the PlanetScope images in the map view, top first, with the
+  same rows, ticks, dragging, selecting and double-click as the list above. Tick images
+  on and off to step through the dates of a place. **Reset to defaults** forgets those
+  choices. There are no Hide or Show selected buttons: a tick does the same.
+- A label drawn over the PlanetScope layer defaults its valid-from date to the
+  PlanetScope image drawn at the middle of the view, as over the purchased imagery's
+  layer. With both layers on, the date is that of the higher one in the Layers panel
+  that draws an image there.
+
+Each layer keeps its own choices in the project (`planetscope_hidden`,
+`planetscope_shown`, `planetscope_order`), and a change to one layer does not draw the
+other again. The two share the cache, the sign-in and the access rules above. The
+catalogue is read from `planetscope_catalog_path` in the plugin settings
+(`v1/imagery/planetscope/catalog`), which answers in the same form as the purchased
+imagery's. The API lists these images to an account with `labels:read` or
+`imagery:read`, and serves their pixels only with `imagery:read`: an account with the
+first alone sees the footprints and the list, and the layer stays empty, the images
+it asked for marked *Refused by the server*. One warning says so, however many images
+were refused.
+
+A project holding these layers, opened with a version of the plugin from before they
+existed, shows both of them empty; nothing is mistaken for the purchased imagery.
+
 ---
 
 ## Ground-date views
@@ -908,7 +956,7 @@ qgis_label_client/
 │   ├── chunkcache.py    the on-disk LRU of streamed imagery chunks
 │   ├── imagerylist.py   the Images in view list: which images, what each row says
 │   ├── imageryproxy.py  the loopback HTTP server GDAL streams imagery from
-│   ├── imagerysource.py streamed layer sources, catalog records, zoom limits, order
+│   ├── imagerysource.py streamed layer sources, the two catalogues, records, order
 │   ├── streaming.py     byte ranges from the cache and signed URLs
 │   ├── collections.py   /collections parsing
 │   ├── coverage.py      survey-coverage classification
@@ -934,7 +982,7 @@ qgis_label_client/
 ├── client.py        the backend calls (worker-thread safe)
 ├── layers.py        OAPIF layer creation and registry-driven configuration
 ├── imagery.py       raster source re-pointing
-├── imagerystream.py streamed imagery: proxy lifecycle, footprints, streamed layers
+├── imagerystream.py streamed imagery: proxy lifecycle, a stack per catalogue, layers
 ├── imagerycover.py  which images newer images cover, with GEOS
 ├── imagerymosaic.py one tile of the combined imagery layer, drawn with GDAL
 ├── qa.py            coverage check

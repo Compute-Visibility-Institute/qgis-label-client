@@ -6,6 +6,21 @@ most recent entries into `metadata.txt` at release time.
 
 ## [Unreleased]
 
+### Added
+
+- **PlanetScope images in QGIS.** A new **PlanetScope · 3 m** section of the panel shows
+  the PlanetScope images people requested in the web viewer, which the plugin did not
+  show before. **Show PlanetScope footprints** outlines them, in blue, and **Add
+  PlanetScope layer** adds one layer, *CVI PlanetScope · Visual*, that draws them all
+  tile by tile, as the purchased imagery's layer does and by the same rules: newer
+  images on top, an image wholly under newer ones off until it is ticked. The layer is
+  added over the purchased imagery's and is separate from it: its own **Images in
+  view** list with ticks, dragging and **Reset to defaults**, its own choices in the
+  project, and a change to one layer does not draw the other again. A label drawn over
+  it defaults its valid-from date to the PlanetScope image under the middle of the
+  view. Images are still requested in the web viewer. The catalogue path is a new
+  setting, `planetscope_catalog_path`.
+
 ### Fixed
 
 - **Imagery: the wait before an unreadable image is tried again no longer grows for the
@@ -64,6 +79,11 @@ most recent entries into `metadata.txt` at release time.
   while a sign-in had run out.** The stream went on waiting for a reconnect that had
   already happened, and until the next renewal, up to an hour, such an image kept
   hiding the images under it and was never tried again.
+- **Imagery: an account that may not stream imagery is warned once.** One warning came
+  up for every image in view: a dozen of them over a dozen images. The API refuses an
+  account, not an image, so one warning now stands for them all, and a new sign-in that
+  is refused too is warned again. Images in view still marks each image that was
+  refused.
 - **Imagery: two covering images with one outline.** A long edge of a covering outline
   kept its whole width wherever another covering outline had the very same edge. That is
   right for two tiles on either side of the edge they share, and wrong for two retakes

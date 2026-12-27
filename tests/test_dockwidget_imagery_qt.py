@@ -90,6 +90,62 @@ def listed(dock):
         signal.disconnect(handler)
 
 
+def test_the_planetscope_section_has_a_list_and_buttons_of_its_own(listed):
+    """A second list in one panel: what is done in it is its own to report, and the
+    purchased imagery's list neither hears of it nor changes."""
+    dock, _rows_list, events = listed
+    view, rows = dock.planetscope_view, dock.planetscope_list
+    assert rows is not dock.imagery_list and view is dock.images_in_view("planetscope")
+    assert rows.accessibleName() == "PlanetScope images in view"
+    assert dock.imagery_list.accessibleName() == "Images in view"
+    planet: list = []
+    handlers = (
+        (view.imageToggled, lambda cid, on: planet.append(("toggled", cid, on))),
+        (view.orderChanged, lambda order: planet.append(("order", order))),
+        (view.rowsSelected, lambda ids, _rows: planet.append(("selected", ids))),
+        (view.zoomRequested, lambda cid: planet.append(("zoom", cid))),
+        (dock.planetscopeFootprintsRequested, lambda *_: planet.append(("footprints",))),
+        (dock.planetscopeLayerRequested, lambda *_: planet.append(("layer",))),
+        (dock.planetscopeResetChoicesRequested, lambda *_: planet.append(("reset",))),
+    )
+    for signal, handler in handlers:
+        signal.connect(handler)
+    try:
+        dock.set_imagery_rows(
+            [_row("square"), _row("older", ticked=False, state="covered")],
+            "2 image(s) in view, top first.",
+            catalogue="planetscope",
+        )
+        assert dock.imagery_row_ids("planetscope") == ["square", "older"]
+        assert dock.imagery_row_ids() == ["top", "middle", "bottom", "analysis"]
+        assert view.label.text() == "2 image(s) in view, top first."
+        rows.item(1).setCheckState(Qt.CheckState.Checked)
+        _turn()
+        assert planet == [("toggled", "older", True)]
+        rows.item(0).setSelected(True)
+        assert planet[-1] == ("selected", ["square"])
+        dock.select_imagery_rows(["older"], catalogue="planetscope")
+        assert dock.selected_imagery_rows("planetscope") == ["older"]
+        assert dock.selected_imagery_rows() == []
+        planet.clear()
+        for button in (
+            dock.planetscope_footprints_button,
+            dock.planetscope_layer_button,
+            dock.planetscope_reset_button,
+        ):
+            enabled = button.isEnabled()
+            button.setEnabled(True)
+            button.click()
+            button.setEnabled(enabled)
+        assert planet == [("footprints",), ("layer",), ("reset",)]
+        # Nothing of it reached the purchased imagery's list.
+        assert events == []
+    finally:
+        for signal, handler in handlers:
+            signal.disconnect(handler)
+        dock.set_imagery_rows([], "", catalogue="planetscope")
+
+
 def test_only_drawable_rows_have_a_tick_box_and_drawing_them_reports_nothing(listed):
     dock, rows, events = listed
     assert dock.imagery_row_ids() == ["top", "middle", "bottom", "analysis"]
@@ -126,7 +182,7 @@ def test_selections_are_reported_unless_made_for_the_map(listed):
     assert dock.selected_imagery_rows() == ["bottom"]
     # The same rows again leave the list, and its selection, alone.
     first = rows.item(0)
-    dock.set_imagery_rows(dock._imagery_rows, "Panned a little.")
+    dock.set_imagery_rows(dock.imagery_view._rows, "Panned a little.")
     assert rows.item(0) is first and dock.selected_imagery_rows() == ["bottom"]
 
 
@@ -182,7 +238,7 @@ def test_a_moved_row_keeps_its_tick_and_the_new_order_is_reported(listed):
     model = rows.model()
     # What Qt's internal move does with a dragged row: the model moves it.
     assert model.moveRow(model.index(0, 0).parent(), 2, model.index(0, 0).parent(), 0)
-    dock._imagery_drag_ended()
+    dock.imagery_view._drag_ended()
     assert events == [("order", ["bottom", "top", "middle", "analysis"])]
     ticks = [rows.item(i).checkState() == Qt.CheckState.Checked for i in range(4)]
     assert ticks == [True, True, False, False]
