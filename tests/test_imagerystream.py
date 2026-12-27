@@ -1252,6 +1252,34 @@ def test_refusals_arriving_together_work_the_stack_out_once(combined):
     assert streaming.purchased._generation > generation
 
 
+def test_an_account_refused_every_image_is_warned_once(combined):
+    """The API refuses an account, not an image: one warning, not one for each image."""
+    streaming = combined.streaming
+    _signed_in_as(combined, "somebody@example.org", signed_in=True)
+
+    def warnings() -> int:
+        return sum("was refused" in message for message in combined.messages)
+
+    streaming._on_problem(COVER.capture_id, "visual", 403, "imagery access is not granted")
+    streaming._on_problem(COVERED.capture_id, "visual", 403, "imagery access is not granted")
+    assert warnings() == 1
+    # Each image is left out all the same, and marked as refused in the list.
+    assert streaming._refused == {COVER.capture_id, COVERED.capture_id}
+    # A renewal is the same sign-in: it has been told.
+    _signed_in_as(combined, "somebody@example.org")
+    streaming._on_problem(COVER.capture_id, "analysis", 403, "imagery access is not granted")
+    assert warnings() == 1
+    # Somebody who signs in again and is refused again is told again, once.
+    _signed_in_as(combined, "somebody@example.org", signed_in=True)
+    streaming._on_problem(COVER.capture_id, "visual", 403, "imagery access is not granted")
+    streaming._on_problem(COVERED.capture_id, "visual", 403, "imagery access is not granted")
+    assert warnings() == 2
+    # And so is another account, signed in to without signing out first.
+    _signed_in_as(combined, "another@example.org")
+    streaming._on_problem(COVER.capture_id, "visual", 403, "imagery access is not granted")
+    assert warnings() == 3
+
+
 def test_a_new_project_does_not_keep_the_last_projects_choices(combined):
     streaming = combined.streaming
     streaming.purchased.hide_images([COVER.capture_id])
@@ -2021,6 +2049,61 @@ def test_an_image_tried_again_draws_only_its_own_layer_again(both):
     both.read.clear()
     streaming._render_tile(_planet_tile(streaming))
     assert both.read == [SQUARE.capture_id]
+
+
+def _count_rebuilds(stack) -> list[int]:
+    """One entry for each time the stack is worked out again from here on."""
+    rebuilt: list[int] = []
+    rebuild = stack._rebuild_index
+    stack._rebuild_index = lambda *args, **kwargs: (rebuilt.append(1), rebuild(*args, **kwargs))[1]
+    return rebuilt
+
+
+def test_an_image_of_one_catalogue_does_not_work_the_others_stack_out_again(both, monkeypatch):
+    """Working a stack out writes every footprint of it and fills its list again: not
+    for an image of the other catalogue, of which nothing in it depends."""
+    streaming = both.streaming
+    _sign_in(streaming)
+    purchased = _count_rebuilds(streaming.purchased)
+    planetscope = _count_rebuilds(streaming.planetscope)
+
+    def rebuilt() -> tuple[int, int]:
+        return len(purchased), len(planetscope)
+
+    # A PlanetScope image that cannot be read: the square under it is drawn meanwhile.
+    streaming._on_undrawn(SQUARE.capture_id)
+    streaming._rebuild_changed()
+    assert rebuilt() == (0, 1)
+    assert streaming.planetscope._covered == frozenset()
+    # Tried again when its wait is over.
+    _retry(both)
+    assert rebuilt() == (0, 2)
+    assert streaming.planetscope._covered == {EARLIER.capture_id}
+    # With nothing reported since, there is nothing to work out.
+    streaming._rebuild_changed()
+    assert rebuilt() == (0, 2)
+    # Refused.
+    streaming._on_problem(SQUARE.capture_id, "visual", 403, "refused")
+    streaming._rebuild_changed()
+    assert rebuilt() == (0, 3)
+    assert SQUARE.capture_id in streaming.planetscope._index.hidden
+    # Failing when the sign-in is renewed, and every image is tried afresh.
+    streaming._on_undrawn(EARLIER.capture_id)
+    streaming._rebuild_changed()
+    assert rebuilt() == (0, 4)
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args, **_kwargs: [object()])
+    monkeypatch.setattr(imagerystream, "_forget_gdal", lambda prefix, **_kwargs: None)
+    streaming.ensure_started = lambda: streaming._proxy
+    for stack in streaming.stacks:
+        stack._refresh_mosaic_layers = lambda: None
+    streaming.reconnect_layers()
+    assert streaming._failing == frozenset() and rebuilt() == (0, 5)
+    # And the other way about: an image of the purchased imagery.
+    streaming._on_undrawn(COVER.capture_id)
+    streaming._rebuild_changed()
+    assert rebuilt() == (1, 5)
+    _retry(both)
+    assert rebuilt() == (2, 5)
 
 
 def test_a_label_over_the_planetscope_layer_takes_the_date_of_its_image(both):

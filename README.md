@@ -629,7 +629,8 @@ catalogue is read from `planetscope_catalog_path` in the plugin settings
 imagery's. The API lists these images to an account with `labels:read` or
 `imagery:read`, and serves their pixels only with `imagery:read`: an account with the
 first alone sees the footprints and the list, and the layer stays empty, the images
-it asked for marked *Refused by the server*.
+it asked for marked *Refused by the server*. One warning says so, however many images
+were refused.
 
 A project holding these layers, opened with a version of the plugin from before they
 existed, shows both of them empty; nothing is mistaken for the purchased imagery.

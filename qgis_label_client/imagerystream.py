@@ -189,6 +189,10 @@ _MARKER_SCALE = 250_000
 #: Wait before retrying layers that failed to open on a server error.
 _RECONNECT_DELAY_MS = 30_000
 
+#: What the warning that streamed imagery was refused is remembered under: one for the
+#: sign-in, not one for each image it was refused.
+_REFUSAL = (403, "")
+
 #: Wait before the combined layer tries again an image it could not draw, and the longest
 #: that wait grows to: doubled each time the image is tried again and fails again, so an
 #: image that stays broken is not retried, and the layer not redrawn, every half minute
@@ -712,6 +716,9 @@ class ImageryStreaming:
         self._retry_due: float | None = None
         self._retry_turn = 0
         self._rebuild_scheduled = False
+        #: The images refused or found failing since the stacks were last worked out for
+        #: them: what the rebuild that is scheduled is for.
+        self._rebuild_for: set[str] = set()
         #: Makes what answers which images cover which, for one catalog as read.
         self._cover_factory: Callable[[], rules.CoverTest] = imagerycover.CoverCheck
         #: One combined layer for each catalogue: the purchased imagery, and the
@@ -928,7 +935,7 @@ class ImageryStreaming:
         if anew:
             # Refusals belonged to the previous sign-in; this one is asked afresh.
             stale = bool(self._refused) or bool(self._failing)
-            self._refused.clear()
+            self._forget_refused()
             self._forget_failing()
             if stale:
                 # Worked out without them here: the reconnect below finds nothing failing
@@ -1033,9 +1040,12 @@ class ImageryStreaming:
             # account refused many images hears of them one by one as it pans: the stack
             # is worked out once for all that arrive together.
             self._refused.add(capture_id)
-            self._schedule_rebuild()
+            self._schedule_rebuild([capture_id])
         if status == 403:
-            if self._first_time((403, capture_id), 3600):
+            # The API refuses an account, not an image: an account that may list images
+            # and not stream them is refused every image in view. Said once for all of
+            # them, and again to the next sign-in; which images they were is in the list.
+            if self._first_time(_REFUSAL, 3600):
                 self.plugin._message(
                     f"Streamed imagery was refused: {message}",
                     Qgis.MessageLevel.Warning,
@@ -1073,9 +1083,11 @@ class ImageryStreaming:
         if self._first_time((status, ref.key), 120):
             log_warning(f"Streaming {capture_id} ({asset}) failed: {message}")
 
-    def _schedule_rebuild(self) -> None:
-        """Work the stack out again on the next turn of the event loop: once for every
-        refusal and failed draw reported until then."""
+    def _schedule_rebuild(self, capture_ids: Iterable[str]) -> None:
+        """Work out again the stacks that list these images, newly refused or failing,
+        on the next turn of the event loop: once for every refusal and failed draw
+        reported until then."""
+        self._rebuild_for.update(capture_ids)
         if self._rebuild_scheduled:
             return
         self._rebuild_scheduled = True
@@ -1083,10 +1095,12 @@ class ImageryStreaming:
 
     def _rebuild_changed(self) -> None:
         self._rebuild_scheduled = False
+        changed, self._rebuild_for = self._rebuild_for, set()
         if self.closed:
             return
-        for stack in self.stacks:
-            # Each layer by itself: what changed in one does not draw the other again.
+        # Each layer by itself: what changed in one neither works the other out again,
+        # with its footprints and its list, nor draws it again.
+        for stack in self._listing(changed):
             before = stack._index
             stack._rebuild_index()
             if stack._index != before:
@@ -1096,18 +1110,26 @@ class ImageryStreaming:
         """The stacks whose combined layer is in the project."""
         return [stack for stack in self.stacks if stack.mosaic_layers()]
 
-    def _rebuild_index(self) -> None:
-        """Work out again what every combined layer draws."""
-        for stack in self.stacks:
+    def _listing(self, capture_ids: Iterable[str] | None) -> list[ImageryStack]:
+        """The stacks whose catalogue lists one of these images; every stack, given
+        ``None``."""
+        if capture_ids is None:
+            return list(self.stacks)
+        wanted = set(capture_ids)
+        return [stack for stack in self.stacks if stack.lists(wanted)]
+
+    def _rebuild_index(self, capture_ids: Iterable[str] | None = None) -> None:
+        """Work out again what the combined layers draw: all of them, or, given images,
+        only the layers of the catalogues that list one of them. Nothing of another
+        catalogue's stack depends on them."""
+        for stack in self._listing(capture_ids):
             stack._rebuild_index()
 
     def _bump_mosaic(self, capture_ids: Iterable[str] | None = None) -> None:
         """Draw the combined layers again from new tiles: all of them, or, given images,
         only the layers of the catalogues that list one of them."""
-        wanted = None if capture_ids is None else set(capture_ids)
-        for stack in self.stacks:
-            if wanted is None or stack.lists(wanted):
-                stack._bump_mosaic()
+        for stack in self._listing(capture_ids):
+            stack._bump_mosaic()
 
     def _undrawn_from_thread(self, capture_ids: Iterable[str], started: float) -> None:
         relay = self._relay
@@ -1161,8 +1183,10 @@ class ImageryStreaming:
         if len(self._waits) == len(self._failing):
             return
         self._tried = tried
-        self._failing = frozenset(self._waits)
-        self._schedule_rebuild()
+        failing = frozenset(self._waits)
+        new = failing - self._failing
+        self._failing = failing
+        self._schedule_rebuild(new)
         self._schedule_retry(now)
 
     def _on_drawn(self, capture_ids: str, started: float) -> None:
@@ -1229,9 +1253,10 @@ class ImageryStreaming:
             tried[capture_id] = _Trial(tried_at, self._waits.pop(capture_id).count)
         self._tried = tried
         self._failing = frozenset(self._waits)
-        self._rebuild_index()
         # Always: the tiles drawn without those images are tried with them again. They
-        # are tiles of the layer whose catalogue lists them; the other is left as drawn.
+        # are tiles of the layer whose catalogue lists them; the other is left as it was
+        # worked out, and as drawn.
+        self._rebuild_index(due)
         self._bump_mosaic(due)
         self._schedule_retry(now)
 
@@ -1250,13 +1275,19 @@ class ImageryStreaming:
         self._retry_turn += 1
         return failing
 
+    def _forget_refused(self) -> None:
+        """Refusals belong to one sign-in: the next is asked for every image afresh,
+        and told if it is refused too."""
+        self._refused.clear()
+        self._seen.pop(_REFUSAL, None)
+
     def _forget_account(self) -> None:
         """Forget what the combined layers were worked out from for one account: the
         tiles drawn for it, the catalogs it may see, what it was refused and what failed
         for it. The caller gives the layers new tile URLs."""
         for stack in self.stacks:
             stack._forget_account()
-        self._refused.clear()
+        self._forget_refused()
         self._forget_failing()
         self._rebuild_index()
 
@@ -1479,9 +1510,10 @@ class ImageryStreaming:
             # The images that could not be drawn are tried again, and hide again.
             failing = self._forget_failing() if afresh else frozenset()
             if failing:
-                # Every stack, also one whose layer is not in the project: its footprints
-                # and its list said which of its images were failing.
-                self._rebuild_index()
+                # Every stack that lists one of them, also one whose layer is not in the
+                # project: its footprints and its list said which of its images were
+                # failing.
+                self._rebuild_index(failing)
             for stack in combined:
                 if stack._records is None:
                     stack._load_catalog()  # repaints the combined layer once loaded
