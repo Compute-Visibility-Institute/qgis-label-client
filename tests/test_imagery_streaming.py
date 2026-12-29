@@ -590,7 +590,6 @@ def test_the_two_catalogues_are_told_apart_only_by_what_lists_an_image():
         "planetscope_shown",
         "planetscope_order",
     )
-    assert rules.LEGACY_SHOWN_KEY in rules.LEGACY_CHOICE_KEYS
 
 
 def test_tile_bounds_match_the_web_mercator_grid():

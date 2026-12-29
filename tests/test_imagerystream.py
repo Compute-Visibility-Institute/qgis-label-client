@@ -151,6 +151,9 @@ class FakeRoot:
     def findGroups(self, _recursive=False):  # noqa: N802
         return list(self.groups)
 
+    def findLayer(self, _layer_id):  # noqa: N802
+        return None
+
     def children(self):
         return []
 
@@ -298,7 +301,11 @@ def test_show_all_fetches_covered_images_too(combined):
     combined.streaming.stack.show_all()
     _draw_tiles(combined.streaming)
     assert COVERED.capture_id in combined.read
+    assert "(1 brought back)" in combined.messages[-1]
     assert "1 image(s) under newer images" in combined.messages[-1]
+    # Again, with every image on already: nothing more is brought back.
+    combined.streaming.stack.show_all()
+    assert "(0 brought back)" in combined.messages[-1]
 
 
 def test_hiding_the_cover_brings_back_what_it_covered(combined):
@@ -400,10 +407,13 @@ def test_show_all_before_the_catalog_is_known_loads_it_first(combined):
     streaming.stack._rebuild_index()
     loaded: list = []
 
-    def load(then=None, **_kwargs):
-        loaded.append(then)
+    def load(then=None, *, after=None, **_kwargs):
+        # Once every catalogue was tried, not as soon as the purchased imagery is read:
+        # the PlanetScope images are among what it turns on.
+        assert then is None
+        loaded.append(after)
         streaming.stack._records = (COVERED, COVER)
-        then()
+        after()
 
     streaming.stack._load_catalog = load
     streaming.stack.show_all()
@@ -1969,10 +1979,17 @@ def test_show_all_and_reset_reach_the_planetscope_images(both):
     # Every image is on; only those the layer would leave off by itself are remembered.
     assert stack._shown == {COVERED.capture_id, EARLIER.capture_id, SQUARE.capture_id}
     assert stack._waiting == frozenset() and stack._covered == frozenset()
-    assert (
-        "That includes 2 image(s) under newer images, now downloaded as you view them "
-        "and 2 PlanetScope image(s); Reset to defaults leaves them out again."
-    ) in both.messages[-1]
+    # Three were off: two under the purchased image, one of them a PlanetScope image,
+    # and the square on top. Each is counted once.
+    assert both.messages[-1] == (
+        "The imagery layer draws every image again (3 brought back). That includes "
+        "2 image(s) under newer images, now downloaded as you view them and "
+        "1 PlanetScope image(s) that were off until ticked; Reset to defaults leaves "
+        "them out again."
+    )
+    # Again: nothing is brought back, and no PlanetScope image is said to be turned on.
+    stack.show_all()
+    assert "(0 brought back)" in both.messages[-1] and "PlanetScope" not in both.messages[-1]
     stack.reset_choices()
     assert stack._shown == set()
     assert stack._waiting == {SQUARE.capture_id}
@@ -2047,8 +2064,16 @@ def test_both_catalogues_are_read_into_one(combined, monkeypatch):
         (SQUARE.capture_id, "planetscope"),
     ]
     assert stack._waiting == {SQUARE.capture_id} and stack._covered == {COVERED.capture_id}
+    # Drawn again once, for the purchased imagery: the PlanetScope image that arrives
+    # after it is off, and changes nothing the layer draws.
     assert stack._generation == generation + 1
     assert combined.messages == []
+    # One that somebody ticked does: the layer is drawn again when it arrives.
+    stack._shown = {SQUARE.capture_id}
+    generation = stack._generation
+    stack._forget_account()
+    stack._load_catalog()
+    assert stack._generation == generation + 2 and stack._waiting == frozenset()
 
 
 def test_the_planetscope_catalogue_path_is_a_setting_of_its_own(combined):
@@ -2088,6 +2113,11 @@ def test_the_purchased_imagery_is_shown_when_the_planetscope_images_cannot_be_li
         COVER.capture_id,
         SQUARE.capture_id,
     ]
+    # A read that fails after one that did not is news, within the hour too.
+    assert len(combined.messages) == 2
+    assert "(Request failed: timed out). They are shown as last read." in combined.messages[-1]
+    stack._load_catalog()
+    assert len(combined.messages) == 2
     # Asked for by somebody, the read says what it could not list every time.
     filled = SimpleNamespace(name=lambda: "Imagery footprints")
     stack._fill_footprints = lambda _records: filled
@@ -2100,10 +2130,74 @@ def test_the_purchased_imagery_is_shown_when_the_planetscope_images_cannot_be_li
         "could not be listed (Request failed: timed out). They are shown as last read."
         in (combined.messages[-1])
     )
-    # Another account's catalog is its own: nothing of the last one's stands for it.
-    stack._forget_account()
+    # Another account's catalog is its own: nothing of the last one's stands for it,
+    # and it is told that its PlanetScope images could not be listed either.
+    said = len(combined.messages)
+    combined.streaming._forget_account()
     stack._load_catalog()
     assert [record.capture_id for record in stack._records] == [COVER.capture_id]
+    assert len(combined.messages) == said + 1
+    assert "The PlanetScope images could not be listed" in combined.messages[-1]
+    assert "as last read" not in combined.messages[-1]
+    # So is the same account, signed in to again.
+    combined.streaming._forget_refused()
+    stack._load_catalog()
+    assert len(combined.messages) == said + 2
+
+
+def test_the_purchased_imagery_does_not_wait_for_the_planetscope_images(combined, monkeypatch):
+    """Each catalogue is read in a task of its own: the purchased imagery is shown, and
+    the layer asked for added, while the PlanetScope images are still being read."""
+    stack = combined.streaming.stack
+    _two_catalogues(combined, monkeypatch, BOUGHT, REQUESTED)
+    feedback = SimpleNamespace(isCanceled=lambda: False)
+    tasks: list = []
+    combined.plugin._run_read_task = lambda name, work, done: tasks.append((name, work, done))
+    filled: list = []
+    layer = SimpleNamespace(name=lambda: "Imagery footprints")
+    stack._fill_footprints = lambda records: (filled.append(len(records)), layer)[1]
+    stack._records = None
+    stack._rebuild_index()
+    told: list[str] = []
+    stack._load_catalog(
+        lambda: told.append("then"),
+        after=lambda: told.append("after"),
+        footprints=True,
+        announce=True,
+    )
+    ((name, work, done),) = tasks
+    assert name == "Load the imagery catalog" and stack._records is None
+    generation = stack._generation
+    done(work(feedback))
+    # Shown, with its footprints, and the caller told: nothing has been said yet.
+    assert [record.capture_id for record in stack._records] == [
+        COVER.capture_id,
+        COVERED.capture_id,
+    ]
+    assert filled == [2] and told == ["then"] and combined.messages == []
+    assert stack._generation == generation + 1
+    (_first, (name, work, done)) = tasks
+    assert name == "Load the PlanetScope images"
+    done(work(feedback))
+    assert SQUARE.capture_id in {record.capture_id for record in stack._records}
+    assert filled == [2, 3] and told == ["then", "after"]
+    # The square starts off: the layer is not drawn again for it.
+    assert stack._generation == generation + 1
+    (said,) = combined.messages
+    assert "Showing 3 imagery footprint(s) in 'Imagery footprints', 1 of them PlanetScope." in said
+    assert len(tasks) == 2
+
+
+def test_a_planetscope_catalogue_that_lists_nothing_new_changes_nothing_shown(
+    combined, monkeypatch
+):
+    stack = combined.streaming.stack
+    _two_catalogues(combined, monkeypatch, BOUGHT, [])
+    rebuilt: list[int] = []
+    rebuild = stack._rebuild_index
+    stack._rebuild_index = lambda *args, **kwargs: (rebuilt.append(1), rebuild(*args, **kwargs))[1]
+    stack._load_catalog()
+    assert rebuilt == [1]
 
 
 def test_a_read_fails_whole_without_the_purchased_imagery_or_a_sign_in(combined, monkeypatch):
@@ -2116,7 +2210,8 @@ def test_a_read_fails_whole_without_the_purchased_imagery_or_a_sign_in(combined,
     served.purchased, served.planetscope = BOUGHT, BackendError("HTTP 401", status=401)
     with pytest.raises(BackendError):
         stack._load_catalog()
-    assert stack._records == (COVERED, COVER)
+    # The purchased imagery was read and is shown: it did not wait to hear that.
+    assert stack._records == (COVER, COVERED)
 
 
 def test_an_image_no_catalog_lists_does_not_work_the_stack_out_again(both):
@@ -2336,15 +2431,15 @@ def test_a_project_saved_with_planetscope_layers_of_its_own_is_brought_over(both
         SimpleNamespace(singleShot=lambda _delay, call: timers.append(call)),
     )
     streaming.on_project_read()
-    # The image ticked there stays ticked. The one unticked is off by itself now, and
-    # the order was among the PlanetScope images alone: neither is kept.
-    assert stack._shown == {EARLIER.capture_id} and stack._hidden == {COVER.capture_id}
+    # Nothing of them is brought over: every PlanetScope image starts off, as the
+    # message says. The tick kept there was for an image under the one drawn on top,
+    # which nothing recorded: kept alone, it would draw the one that was hidden and
+    # leave out the one that was seen.
+    assert stack._shown == set() and stack._hidden == {COVER.capture_id}
     assert stack._order == []
-    assert entries == {
-        (scope, rules.HIDDEN_KEY): COVER.capture_id,
-        (scope, rules.SHOWN_KEY): EARLIER.capture_id,
-        (scope, rules.ORDER_KEY): "",
-    }
+    assert stack._waiting == {SQUARE.capture_id, EARLIER.capture_id}
+    # The project's own choices stand as they were, and the old entries are gone.
+    assert entries == {(scope, rules.HIDDEN_KEY): COVER.capture_id}
     # The layers go once the project is read, not while it is: and the panel says so.
     assert both.project.removed == [] and both.messages == []
     (remove,) = timers
@@ -2358,7 +2453,7 @@ def test_a_project_saved_with_planetscope_layers_of_its_own_is_brought_over(both
     streaming.on_project_read()
     remove()
     assert timers == [] and len(both.messages) == 1 and both.project.removed == ["old-1", "old-2"]
-    assert stack._shown == {EARLIER.capture_id}
+    assert stack._shown == set()
 
 
 def test_a_project_with_nothing_of_version_0_6_0_is_left_as_it_is(both, monkeypatch):
@@ -2374,3 +2469,195 @@ def test_a_project_with_nothing_of_version_0_6_0_is_left_as_it_is(both, monkeypa
     assert timers == [] and both.messages == [] and both.project.removed == []
     # Nothing is written to a project whose choices are only read.
     assert both.project.entries == {(scope, rules.SHOWN_KEY): COVERED.capture_id}
+
+
+# --- what the review of the one layer found --------------------------------------------------
+
+#: A PlanetScope record with nothing the plugin streams: a preview and the delivery.
+BARE = capture(
+    13,
+    LATER,
+    (-30.02, 9.98, -29.88, 10.12),
+    gsd=3.0,
+    assets=("thumbnail", "raw"),
+    outline=False,
+    source="planetscope",
+)
+
+
+class FakeStreamed:
+    """A layer opened by itself for analysis, as far as adding it goes."""
+
+    def __init__(self, _source, name, _provider) -> None:
+        self._name = name
+
+    def isValid(self):  # noqa: N802
+        return True
+
+    def name(self):
+        return self._name
+
+    def setCustomProperty(self, *_args):  # noqa: N802
+        pass
+
+
+def test_an_image_opened_as_another_rendering_is_added_not_a_problem(both, monkeypatch):
+    """A PlanetScope image has no analysis image: selected, it opens as its Visual one.
+    The message says so apart from what was not added, and is no warning."""
+    streaming = both.streaming
+    said: list[tuple] = []
+    both.plugin._message = lambda text, level=None, **_kwargs: said.append((text, level))
+    monkeypatch.setattr(imagerystream, "QgsRasterLayer", FakeStreamed)
+    probe = imagerystream.Probe(width=512, height=512, overviews=(), pixel_size_m=None)
+    levels = imagerystream.Qgis.MessageLevel
+    results = [(SQUARE, AssetRef(SQUARE.capture_id, "visual"), probe, "")]
+    streaming._add_streamed(streaming._proxy, results, "analysis", 0)
+    ((text, level),) = said
+    assert "Streaming 1 image(s)." in text
+    assert "No Analysis (4-band) image, so another was added: scene-11 as Visual (RGB)." in text
+    assert "Not added" not in text and level is levels.Success
+    # With an image that really was not added, that one is the warning.
+    said.clear()
+    results.append((COVER, None, None, "it has no streamable image"))
+    streaming._add_streamed(streaming._proxy, results, "analysis", 0)
+    ((text, level),) = said
+    assert "Not added: scene-2: it has no streamable image." in text
+    assert "so another was added: scene-11 as Visual (RGB)." in text
+    assert level is levels.Warning and levels.Warning is not levels.Success
+
+
+def test_analysis_with_nothing_found_points_to_the_planetscope_images_in_view(both):
+    """The search is of the purchased imagery alone, while the list and the footprints
+    show both kinds in view."""
+    streaming = both.streaming
+    stack = streaming.stack
+    stack._records = (SQUARE, EARLIER)
+    stack._rebuild_index()
+    streaming._canvas_bbox = lambda quiet=False: VIEW
+    streaming._view_polygon = lambda: None
+    streaming._add_streamed(streaming._proxy, [], "analysis", 0)
+    assert both.messages[-1] == (
+        "No purchased imagery covers this view. 2 PlanetScope image(s) are in view: "
+        "select a footprint and click Add imagery layer to open that image on its own, "
+        "as its Visual (RGB) image."
+    )
+    # With none of those in view either, there is nothing to point to.
+    streaming._canvas_bbox = lambda quiet=False: (10.0, 10.0, 10.1, 10.1)
+    streaming._add_streamed(streaming._proxy, [], "analysis", 0)
+    assert both.messages[-1] == "No imagery covers this view. Zoom out, or show the footprints."
+
+
+def test_a_planetscope_image_the_layer_cannot_draw_is_not_one_to_tick(combined):
+    """It has no tick box: no message counts it among those to tick, and no button
+    leaves it remembered as on, with its outline coloured as drawn."""
+    stack = combined.streaming.stack
+    stack._records = (COVER, BARE)
+    stack._rebuild_index()
+    assert BARE.assets == () and stack._waiting == frozenset()
+    assert stack._waiting_text() == ""
+    assert BARE.capture_id in stack._index.hidden
+    scope = imagerystream._PROJECT_SCOPE
+    for turn_on in (stack.show_all, lambda: stack.show_images([BARE.capture_id])):
+        turn_on()
+        assert stack._shown == set()
+        assert combined.project.entries[(scope, rules.SHOWN_KEY)] == ""
+        assert BARE.capture_id in stack._index.hidden
+    stack.show_all()
+    assert "(0 brought back)" in combined.messages[-1]
+    assert "PlanetScope" not in combined.messages[-1]
+    # A tick saved for an image the catalogue does not list just now is kept: its
+    # catalogue may not have been read yet.
+    stack._shown = {SQUARE.capture_id}
+    stack._rebuild_index()
+    assert stack._shown == {SQUARE.capture_id}
+
+
+def test_the_nir_layer_does_not_invite_ticks_it_cannot_draw(both, monkeypatch):
+    """A PlanetScope image has a visual image only."""
+    streaming = both.streaming
+    stack = streaming.stack
+    assert "1 PlanetScope image(s) start off" in stack._waiting_text("visual")
+    assert stack._waiting_text("nir") == ""
+    stack._announce_mosaic(_combined_layer("nir"), added=True)
+    assert "PlanetScope" not in both.messages[-1]
+    stack._announce_mosaic(_combined_layer("visual"), added=True)
+    assert "1 PlanetScope image(s) start off" in both.messages[-1]
+    # Ticked all the same, beside the NIR layer alone, its row says which layer draws it.
+    dock = both.plugin.dock = FakeDock()
+    streaming._canvas_bbox = lambda quiet=False: VIEW
+    stack.set_image_shown(SQUARE.capture_id, True)
+    assert dock.rows[0].state == "shown"
+    layers = [_combined_layer("nir")]
+    monkeypatch.setattr(imagerystream, "mosaic_layers", lambda *_args: list(layers))
+    streaming.refresh_view_list()
+    assert (dock.rows[0].capture_id, dock.rows[0].state) == (SQUARE.capture_id, "other-rendering")
+    assert "Only in the Visual layer" in dock.rows[0].text
+    # The purchased image under it has both renderings.
+    assert dock.rows[1].state == "shown"
+    layers.append(_combined_layer("visual"))
+    streaming.refresh_view_list()
+    assert dock.rows[0].state == "shown"
+
+
+def test_a_combined_layer_leaving_the_project_lists_the_images_again(combined):
+    streaming = combined.streaming
+    started: list[int] = []
+    streaming._view_timer = SimpleNamespace(start=lambda: started.append(1))
+    streaming._layers_removed(["combined-nir"])
+    assert started == [1]
+
+
+def test_the_list_over_many_squares_nobody_ticked_keeps_the_images_drawn(combined):
+    streaming = combined.streaming
+    stack = streaming.stack
+    squares = tuple(
+        capture(
+            100 + n,
+            LATER,
+            (-30.02, 9.98, -29.88, 10.12),
+            gsd=3.0,
+            assets=PLANET_ASSETS,
+            outline=False,
+            source="planetscope",
+        )
+        for n in range(imagerystream.imagerylist.ROW_LIMIT + 50)
+    )
+    stack._records = (COVERED, COVER, *squares)
+    stack._rebuild_index()
+    dock = combined.plugin.dock = FakeDock()
+    streaming._canvas_bbox = lambda quiet=False: VIEW
+    streaming.refresh_view_list()
+    assert len(dock.rows) == imagerystream.imagerylist.ROW_LIMIT
+    # The one image the layer draws is under every square, and is listed all the same.
+    assert dock.rows[-1].capture_id == COVER.capture_id and dock.rows[-1].state == "shown"
+    assert dock.note == ("200 of 252 images in view, those drawn first; zoom in to list the rest.")
+
+
+def test_a_new_layer_takes_the_place_of_the_one_it_replaces():
+    """Where the old one was in the layer tree, directly above it, ticked as it was."""
+    from qgis.core import QgsLayerTreeLayer
+
+    def node(layer_id: str):
+        made = QgsLayerTreeLayer()
+        made.layerId = lambda: layer_id
+        return made
+
+    old = SimpleNamespace(id=lambda: "old")
+    new = SimpleNamespace(id=lambda: "new")
+    other, mine, added = node("other"), node("old"), node("new")
+    ticked: list[bool] = []
+    added.setItemVisibilityChecked = ticked.append
+    inserted: list = []
+    group = SimpleNamespace(
+        children=lambda: [other, mine],
+        insertLayer=lambda index, layer: (inserted.append((index, layer)), added)[1],
+    )
+    mine.parent = lambda: group
+    mine.itemVisibilityChecked = lambda: False
+    root = SimpleNamespace(findLayer=lambda layer_id: mine if layer_id == "old" else None)
+    project = SimpleNamespace(layerTreeRoot=lambda: root)
+    assert imagerystream._take_place(project, old, new) is True
+    assert inserted == [(1, new)] and ticked == [False]
+    # One that is not in the layer tree has no place to take.
+    assert imagerystream._take_place(project, new, old) is False
+    assert inserted == [(1, new)]

@@ -31,8 +31,8 @@ from .imagerysource import (
     footprint_meets_polygon,
 )
 
-#: Most rows the list holds: the top of the stack in view. Zoomed out over many images,
-#: the rest are counted, not listed.
+#: Most rows the list holds. Zoomed out over more images than that, the rest are
+#: counted, not listed (:func:`listed` says which are).
 ROW_LIMIT = 200
 
 #: Longest title a row shows; the whole one is in its tooltip.
@@ -55,6 +55,9 @@ REFUSED = "refused"
 FAILING = "failing"
 #: It has no rendering the combined layer draws (Visual or NIR).
 UNAVAILABLE = "unavailable"
+#: On, but with none of the renderings of the combined layers in the project: a
+#: Visual-only image beside the NIR layer alone. Ticked, and not drawn on this map.
+ELSEWHERE = "other-rendering"
 
 
 @dataclass(frozen=True)
@@ -106,9 +109,11 @@ def _state(
     stack: StackState | None,
     refused: Collection[str],
     failing: Collection[str] = (),
+    layers: Collection[str] = (),
 ) -> tuple[str, bool]:
     """The row's state, and whether its tick box is ticked."""
-    if not set(record.assets).intersection(MOSAIC_ASSETS):
+    drawable = set(record.assets).intersection(MOSAIC_ASSETS)
+    if not drawable:
         return UNAVAILABLE, False
     shown = stack.shown if stack is not None else not record.starts_off
     if record.capture_id in refused:
@@ -118,6 +123,8 @@ def _state(
             return COVERED, False
         # Off is what such an image is by itself: unticking it is no choice to name.
         return (STARTS_OFF if record.starts_off else OFF), False
+    if layers and not drawable.intersection(layers):
+        return ELSEWHERE, True
     if record.capture_id in failing:
         return FAILING, True
     if stack is not None and stack.covered:
@@ -135,12 +142,31 @@ def above_words(custom_order: bool, *, several: bool = False) -> str:
     return "the images above them" if several else "images above"
 
 
-def _words(state: str, custom_order: bool, source: str = PURCHASED.label) -> tuple[str, str]:
-    """What a row says about its state, short and in full. ``source`` is what the
-    catalogue that lists the image calls its images (:attr:`Catalogue.label`)."""
+def _short(assets: Iterable[str]) -> str:
+    """Renderings by their short names, in the combined layer's order: "Visual or NIR"."""
+    wanted = set(assets)
+    return " or ".join(SHORT_LABELS.get(a, a) for a in MOSAIC_ASSETS if a in wanted)
+
+
+def _words(
+    state: str,
+    custom_order: bool,
+    source: str = PURCHASED.label,
+    *,
+    openable: bool = True,
+    own: str = "",
+    on_map: str = "",
+) -> tuple[str, str]:
+    """What a row says about its state, short and in full.
+
+    ``source`` is what the catalogue that lists the image calls its images
+    (:attr:`Catalogue.label`); ``openable``, whether it has any image to open by itself.
+    ``own`` are the renderings it has that the combined layer draws and ``on_map`` those
+    of the combined layers in the project, both as :func:`_short` words them.
+    """
     above = above_words(custom_order)
     layer = "imagery layer"
-    renderings = " or ".join(SHORT_LABELS.get(asset, asset) for asset in MOSAIC_ASSETS)
+    renderings = _short(MOSAIC_ASSETS)
     return {
         SHOWN: ("", f"Drawn in the {layer}."),
         SHOWN_COVERED: (
@@ -170,8 +196,17 @@ def _words(state: str, custom_order: bool, source: str = PURCHASED.label) -> tup
         ),
         UNAVAILABLE: (
             f"No {renderings} image",
-            f"The {layer} cannot draw it; Add imagery layer with Analysis (4-band) opens "
-            "it on its own.",
+            (
+                f"The {layer} cannot draw it; Add imagery layer with Analysis (4-band) "
+                "opens it on its own."
+                if openable
+                else f"The {layer} cannot draw it, and it has no image to open on its own."
+            ),
+        ),
+        ELSEWHERE: (
+            f"Only in the {own} layer",
+            f"Ticked, but it has no {on_map} image, so the {layer} in this project does "
+            f"not draw it. Add imagery layer with {own} draws it.",
         ),
     }[state]
 
@@ -183,11 +218,25 @@ def row(
     *,
     failing: Collection[str] = (),
     custom_order: bool = False,
+    layers: Collection[str] = (),
 ) -> ImageRow:
-    """The row for one image of the combined layer."""
-    state, ticked = _state(record, stack, refused, failing)
+    """The row for one image of the combined layer.
+
+    ``layers`` are the renderings of the combined layers in the project. An image that
+    is on and has none of them says so, in place of saying it is drawn; with no combined
+    layer in the project, a row says what the layer would draw.
+    """
+    state, ticked = _state(record, stack, refused, failing, layers)
     catalogue = record.catalogue
-    short, full = _words(state, custom_order, catalogue.label)
+    short, full = _words(
+        state,
+        custom_order,
+        catalogue.label,
+        # Analysis opens the image asked for, else the first it has: any will do.
+        openable=bool(record.assets),
+        own=_short(record.assets),
+        on_map=_short(layers),
+    )
     facts = [
         record.date or "undated",
         # A PlanetScope image says so, whatever its supplier and platform are recorded
@@ -227,6 +276,32 @@ def row(
     )
 
 
+def listed(
+    visible: Sequence[CaptureRecord],
+    states: Mapping[str, StackState],
+    limit: int = ROW_LIMIT,
+) -> list[CaptureRecord]:
+    """The images in view the list holds (top first): at most ``limit`` of them.
+
+    With more in view, the images that are on come first: the topmost ``limit`` of
+    them, and only then, while there is room, the topmost of the rest. So a view over
+    hundreds of PlanetScope squares nobody ticked still lists the images the layer
+    draws, which are the ones somebody may want to untick or drag. Listed in the order
+    drawn all the same.
+    """
+    if len(visible) <= limit:
+        return list(visible)
+
+    def on(record: CaptureRecord) -> bool:
+        state = states.get(record.capture_id)
+        return state.shown if state is not None else not record.starts_off
+
+    keep = [record for record in visible if on(record)][:limit]
+    keep += [record for record in visible if not on(record)][: limit - len(keep)]
+    kept = {record.capture_id for record in keep}
+    return [record for record in visible if record.capture_id in kept]
+
+
 def rows(
     visible: Sequence[CaptureRecord],
     states: Mapping[str, StackState],
@@ -234,9 +309,10 @@ def rows(
     *,
     failing: Collection[str] = (),
     custom_order: bool = False,
+    layers: Collection[str] = (),
     limit: int = ROW_LIMIT,
 ) -> list[ImageRow]:
-    """The rows for the images in view (top first), at most ``limit`` of them."""
+    """The rows for the images in view (top first): those :func:`listed` keeps."""
     return [
         row(
             record,
@@ -244,8 +320,9 @@ def rows(
             refused,
             failing=failing,
             custom_order=custom_order,
+            layers=layers,
         )
-        for record in visible[:limit]
+        for record in listed(visible, states, limit)
     ]
 
 
@@ -254,13 +331,23 @@ def summary(
     *,
     limit: int = ROW_LIMIT,
     custom_order: bool = False,
+    drawn_first: bool = False,
 ) -> str:
-    """The line above the list. ``None``: no catalog has been read yet."""
+    """The line above the list. ``None``: no catalog has been read yet.
+
+    ``drawn_first``: the rows are not simply the top of the stack, because images that
+    are off were passed over for ones that are on (:func:`listed`).
+    """
     if in_view_count is None:
         return "Show the imagery footprints or add an imagery layer to list the images in view."
     if in_view_count == 0:
         return "No catalog images in view."
-    if in_view_count > limit:
+    if in_view_count > limit and drawn_first:
+        text = (
+            f"{limit} of {in_view_count} images in view, those drawn first; zoom in to "
+            "list the rest."
+        )
+    elif in_view_count > limit:
         text = f"The top {limit} of {in_view_count} images in view; zoom in to list the rest."
     else:
         text = f"{in_view_count} image(s) in view, top first."

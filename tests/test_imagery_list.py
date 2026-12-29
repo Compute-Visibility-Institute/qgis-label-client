@@ -143,6 +143,42 @@ def test_refused_and_undrawable_images_are_marked():
     row = imagerylist.row(analysis_only, rules.StackState(True, False))
     assert (row.state, row.ticked, row.greyed, row.checkable) == ("unavailable", False, True, False)
     assert "No Visual or NIR image" in row.text
+    assert "Add imagery layer with Analysis (4-band) opens it on its own." in row.tooltip
+    # One with nothing to stream at all is not said to open any other way: a PlanetScope
+    # record with only a thumbnail and the vendor's delivery, say.
+    nothing = named(capture(3, NEW, VIEW, assets=("thumbnail", "raw"), source="planetscope"))
+    row = imagerylist.row(nothing, rules.StackState(False, False, starts_off=True))
+    assert (row.state, row.checkable) == ("unavailable", False)
+    assert "Analysis" not in row.tooltip
+    assert "it has no image to open on its own" in row.tooltip
+
+
+def test_an_image_in_none_of_the_layers_in_the_project_says_which_layer_draws_it():
+    """A PlanetScope image has a visual image only: beside the NIR layer alone, a tick
+    on it draws nothing, and its row says so in place of saying it is drawn."""
+    square = named(capture(1, NEW, VIEW, gsd=3.0, assets=("visual",), source="planetscope"))
+    ticked = states_of([square], {square.capture_id: True})
+    (row,) = imagerylist.rows([square], ticked, layers={"nir"})
+    assert (row.state, row.ticked, row.greyed, row.checkable) == (
+        "other-rendering",
+        True,
+        True,
+        True,
+    )
+    assert "Only in the Visual layer" in row.text
+    assert "it has no NIR image" in row.tooltip
+    assert "Add imagery layer with Visual draws it." in row.tooltip
+    # With the Visual layer in the project too, or no combined layer yet, it is drawn.
+    for layers in ({"visual", "nir"}, {"visual"}, set()):
+        (row,) = imagerylist.rows([square], ticked, layers=layers)
+        assert (row.state, row.greyed) == ("shown", False)
+    # Unticked, it says what a tick is for, as ever.
+    (row,) = imagerylist.rows([square], states_of([square]), layers={"nir"})
+    assert row.state == "starts-off"
+    # A purchased image with both renderings is drawn in either layer.
+    bought = named(capture(2, NEW, VIEW))
+    (row,) = imagerylist.rows([bought], states_of([bought]), layers={"nir"})
+    assert row.state == "shown"
 
 
 def test_a_planetscope_row_says_what_it_is_and_starts_unticked():
@@ -229,7 +265,7 @@ def test_a_row_shortens_a_long_title_and_skips_what_is_not_recorded():
 
 
 def test_the_list_holds_the_top_of_the_stack_and_says_how_many_more():
-    records = [capture(n, NEW, VIEW) for n in range(1, 6)]
+    records = [capture(n, NEW, (-30.0 + n, 10.0, -29.9 + n, 10.1)) for n in range(1, 6)]
     rows = imagerylist.rows(records, states_of(records), limit=3)
     assert [row.capture_id for row in rows] == [record.capture_id for record in records[:3]]
     assert imagerylist.summary(5, limit=3) == (
@@ -239,3 +275,36 @@ def test_the_list_holds_the_top_of_the_stack_and_says_how_many_more():
     assert "Reset to defaults" in imagerylist.summary(2, custom_order=True)
     assert imagerylist.summary(0) == "No catalog images in view."
     assert "footprints" in imagerylist.summary(None)
+
+
+def test_with_more_in_view_than_the_list_holds_the_images_that_are_on_come_first():
+    """A view over hundreds of PlanetScope squares nobody ticked, mostly newer than the
+    purchased imagery: the purchased images the layer draws are still listed."""
+    squares = [
+        capture(n, NEW, VIEW, assets=("visual",), outline=False, source="planetscope")
+        for n in range(1, 251)
+    ]
+    bought = [capture(300 + n, OLD, (-30.0 + n, 10.0, -29.9 + n, 10.1)) for n in range(1, 4)]
+    ticked = squares[240]
+    # As drawn, top first: every square is newer than the purchased images.
+    visible = [*squares, *bought]
+    states = states_of(visible, {ticked.capture_id: True})
+    listed = imagerylist.listed(visible, states)
+    assert len(listed) == imagerylist.ROW_LIMIT
+    ids = [record.capture_id for record in listed]
+    assert {ticked.capture_id, *(record.capture_id for record in bought)} <= set(ids)
+    # In the order drawn all the same: the rest of the rows are the topmost squares.
+    assert listed == [r for r in visible if r.capture_id in set(ids)]
+    assert ids[:196] == [record.capture_id for record in squares[:196]]
+    rows = imagerylist.rows(visible, states)
+    assert [row.capture_id for row in rows] == ids
+    assert [row.state for row in rows][-4:] == ["shown"] * 4
+    assert imagerylist.summary(len(visible), drawn_first=True) == (
+        "200 of 253 images in view, those drawn first; zoom in to list the rest."
+    )
+    # With fewer in view than the list holds, or every image on, it is the top as ever.
+    assert imagerylist.listed(visible[:150], states) == visible[:150]
+    all_on = states_of(squares, dict.fromkeys((r.capture_id for r in squares), True))
+    assert imagerylist.listed(squares, all_on) == squares[: imagerylist.ROW_LIMIT]
+    # More on than the list holds: the topmost of those.
+    assert imagerylist.listed(visible, all_on | states_of(bought), limit=5) == squares[:5]

@@ -105,6 +105,7 @@ def test_every_attachment_registers_a_teardown(fake_iface):
         "imagery source preprocessor",
         "imagery source writer",
         "imagery valid-time source",
+        "imagery list layer removals",
         "menu: connection prompt",
         "menu: Unpushed edits…",
         "pending layer additions",

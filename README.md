@@ -513,8 +513,8 @@ and listed in one list; what differs for a PlanetScope image is under
 - **Hide selected images** leaves the selected footprints' images out of that layer (their
   outlines turn grey). **Show selected images** draws them, even one under newer images,
   which is then downloaded as you view it, as before. **Show all images** draws every
-  image, those under newer images and the PlanetScope images too, and says how many of
-  those it turned on. These
+  image, those under newer images and the PlanetScope images too, and says how many it
+  brought back and how many of those kinds are now on. These
   choices are saved in the project and kept when the catalog is read again; a new project
   starts from the defaults. A choice is remembered only where it differs from what the
   layer does by itself -- an image left out that would be drawn, or one drawn that newer
@@ -523,13 +523,17 @@ and listed in one list; what differs for a PlanetScope image is under
 - **Images in view** lists the catalog images whose footprints meet the map view, in the
   order the imagery layer draws them, top first. The view is what the map shows: on a
   rotated map, not the corners its bounding box adds. It follows the map once the view
-  stops moving, and holds at most the top 200; zoom in to list the rest. Each row shows
+  stops moving, and holds at most 200: the top 200, or, where some of those are off, the
+  images that are drawn first and then the topmost of the rest. Zoom in to list the
+  others. Each row shows
   the capture date, supplier, ground resolution and title -- *PlanetScope* in place of
   the supplier for a PlanetScope image -- and says when an image is
   not drawn: *Covered by newer images* (or *by images above*, in an order you dragged),
   *Turned off*, *Off until ticked* (a PlanetScope image nobody ticked), *On though
   covered* (downloaded as you view it), *Could not be read;
-  trying again* (the images under it are drawn meanwhile), *Refused by the server*, or
+  trying again* (the images under it are drawn meanwhile), *Refused by the server*,
+  *Only in the Visual layer* (ticked, but the project has only the NIR layer and the
+  image has no NIR rendering), or
   *No Visual or NIR image* (no tick box: the layer cannot draw it). Rows not drawn are
   grey.
   - **Tick or untick** a row to draw the image or leave it out: the same choice as Show
@@ -555,7 +559,8 @@ and listed in one list; what differs for a PlanetScope image is under
   with their raw bands, for band combinations and stretches, the newest on top. Labels
   drawn over one default their valid-from date to its acquisition time. A PlanetScope
   image has no analysis image: selected, it opens as its Visual image, and the message
-  bar says so.
+  bar says so. With none selected and no purchased image in view, the message says how
+  many PlanetScope images are in view.
 - **Clear imagery cache** empties the cache described below.
 
 How it works. The plugin runs a small server on `127.0.0.1`. A separate image layer is a
@@ -626,7 +631,9 @@ requested in the web viewer, not here.
   holding the footprints or the imagery layer is opened.
 - **It has a visual image only.** The *CVI imagery · NIR* layer does not draw it, and
   does not date a label by it. For that reason it does not cover an image that has a NIR
-  rendering: that one stays on under it.
+  rendering: that one stays on under it. In a project with the NIR layer alone, a
+  ticked PlanetScope row says *Only in the Visual layer*, and the message on adding the
+  NIR layer does not ask for ticks.
 - **A label drawn over the imagery layer** defaults its valid-from date to the image
   drawn on top at the middle of the view, of either kind: a ticked PlanetScope image
   newer than the purchased one gives its own date.
@@ -634,9 +641,12 @@ requested in the web viewer, not here.
 Choices about PlanetScope images are kept in the project with the others
 (`imagery_hidden`, `imagery_shown`, `imagery_order`). The catalogue is read from
 `planetscope_catalog_path` in the plugin settings (`v1/imagery/planetscope/catalog`),
-which answers in the same form as the purchased imagery's. If it cannot be read -- a
+which answers in the same form as the purchased imagery's. It is read after the
+purchased imagery's, which is shown without waiting for it. If it cannot be read -- a
 server from before it had these images, say -- the purchased imagery is shown all the
-same, the PlanetScope images stand as last read in this session, and a warning says so.
+same, the PlanetScope images stand as last read in this session, and a warning says so:
+once an hour while it stays unread, and again after a read that worked, a new sign-in
+or another account.
 The API lists these images to an account with `labels:read` or `imagery:read`, and
 serves their pixels only with `imagery:read`: an account with the first alone sees their
 footprints and rows, and one it ticks is marked *Refused by the server*. One warning
@@ -645,10 +655,16 @@ says so, however many images were refused.
 **Projects saved with version 0.6.0.** That version drew the PlanetScope images in a
 layer of their own, *CVI PlanetScope · Visual*, with a *PlanetScope footprints* layer and
 a second list. Nothing draws those layers any more: when such a project opens they are
-removed, and a message that stays until closed names them. An image ticked in the old
-list although newer ones covered it stays ticked. The others follow the rule above and
-start off, and an order dragged in the old list, which was among the PlanetScope images
-alone, is not kept.
+removed, and a message that stays until closed names them. Nothing ticked, unticked or
+dragged in the old list is kept: every PlanetScope image follows the rule above and
+starts off. The old list kept a tick only for an image drawn under a newer one, and
+nothing for the newer one it drew on top, so its ticks alone would show the opposite of
+what was saved.
+
+A project saved by any earlier version also gets a new *Imagery footprints* layer when
+its catalog is read, because the old one cannot tell the two kinds of image apart. The
+new layer takes the old one's place in the layer tree, ticked or unticked as it was; a
+style given to the old layer is not kept.
 
 ---
 

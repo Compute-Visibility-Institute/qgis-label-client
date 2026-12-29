@@ -123,12 +123,11 @@ _CATALOGUE = {catalogue.key: catalogue for catalogue in CATALOGUES}
 
 #: What version 0.6.0 marked the PlanetScope images' own combined layer and footprints
 #: layer with, and the project entries it kept their choices under. A project saved
-#: with them is brought over when it opens: the choices by
+#: with them loses both when it opens: the entries by
 #: ``imagerystream.ImageryStack._load_choices``, the layers by
 #: ``imagerystream.ImageryStreaming._drop_legacy_layers``.
 LEGACY_LAYER_PROPERTIES = ("cvi/planetscope_mosaic", "cvi/planetscope_footprints")
-LEGACY_SHOWN_KEY = "planetscope_shown"
-LEGACY_CHOICE_KEYS = ("planetscope_hidden", LEGACY_SHOWN_KEY, "planetscope_order")
+LEGACY_CHOICE_KEYS = ("planetscope_hidden", "planetscope_shown", "planetscope_order")
 
 
 def mosaic_name(asset: str) -> str:

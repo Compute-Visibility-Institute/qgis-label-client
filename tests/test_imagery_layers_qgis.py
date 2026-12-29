@@ -119,13 +119,27 @@ def test_a_footprints_layer_without_the_source_column_is_replaced(imagery):
     fields = "&".join(f"field={name}:{kind}" for name, kind in imagerystream._FOOTPRINT_FIELDS[:-1])
     old = QgsVectorLayer(f"MultiPolygon?crs=EPSG:4326&{fields}", "Imagery footprints", "memory")
     old.setCustomProperty(rules.FOOTPRINTS_PROPERTY, True)
-    imagery.project.addMapLayer(old)
+    # Where somebody left it: in a group of their own, under another layer, unticked.
+    above = QgsVectorLayer("Point?crs=EPSG:4326", "Somebody's own layer", "memory")
+    root = imagery.project.layerTreeRoot()
+    group = root.addGroup("Somebody's group")
+    for made in (above, old):
+        imagery.project.addMapLayer(made, False)
+        group.addLayer(made)
+    root.findLayer(old.id()).setItemVisibilityChecked(False)
     old_id = old.id()
     layer = imagery.stack._fill_footprints(imagery.stack._records)
     assert imagery.project.mapLayer(old_id) is None
     assert layer.id() != old_id and layer.fields().indexOf("source") >= 0
     assert layer.featureCount() == 2
     assert imagerystream.footprints_layer(imagery.project) is layer
+    # The new one is where the old one was, and unticked as it was.
+    assert [node.layerId() for node in group.children()] == [above.id(), layer.id()]
+    assert root.findLayer(layer.id()).itemVisibilityChecked() is False
+    assert [found.name() for found in root.findGroups()] == ["Somebody's group"]
+    # Filled again, it is the same layer in the same place.
+    assert imagery.stack._fill_footprints(imagery.stack._records) is layer
+    assert [node.layerId() for node in group.children()] == [above.id(), layer.id()]
 
 
 def test_a_project_of_version_0_6_0_loses_its_planetscope_layers_and_entries(imagery):
@@ -157,9 +171,10 @@ def test_a_project_of_version_0_6_0_loses_its_planetscope_layers_and_entries(ima
         "PlanetScope footprints",
     }
     imagery.streaming.on_project_read()
-    # The image ticked in the old layer is ticked in the one layer.
-    assert stack._shown == {SQUARE.capture_id}
-    assert project.readEntry(SCOPE, rules.SHOWN_KEY, "") == (SQUARE.capture_id, True)
+    # Nothing ticked in the old layer is brought over: every PlanetScope image starts
+    # off in the one layer, and the project is written nothing in its place.
+    assert stack._shown == set() and stack._waiting == {SQUARE.capture_id}
+    assert project.readEntry(SCOPE, rules.SHOWN_KEY, "") == ("", False)
     for key in rules.LEGACY_CHOICE_KEYS:
         assert project.readEntry(SCOPE, key, "") == ("", False)
     # The layers go on the next turn of the event loop.
