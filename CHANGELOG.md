@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Changed
+
+- **The Opacity slider is in Image adjustments**, at the end of it, and folds away with it.
+  It was above the **Images in view** list. Below 100%, the section's heading says the
+  opacity, as in *Auto, 40% opacity*. **Reset** and **Hold to see original** leave it as it is.
+
 ## [0.7.0] - 2026-12-31
 
 ### Added

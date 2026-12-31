@@ -683,8 +683,8 @@ def test_the_original_is_asked_for_while_the_button_is_down(adjusting):
 def test_the_mouse_wheel_scrolls_the_panel_and_moves_no_slider(adjusting):
     from qgis.PyQt.QtGui import QWheelEvent
 
-    dock, controls, events = adjusting
-    for slider in (*controls.sliders.values(), dock.imagery_opacity.slider):
+    _dock, controls, events = adjusting
+    for slider in (*controls.sliders.values(), controls.opacity.slider):
         before = slider.value()
         wheel = QWheelEvent(
             QPointF(5, 5),
@@ -702,8 +702,8 @@ def test_the_mouse_wheel_scrolls_the_panel_and_moves_no_slider(adjusting):
 
 
 def test_the_opacity_slider_shows_the_layers_and_reports_only_its_own_moves(adjusting):
-    dock, _controls, events = adjusting
-    opacity = dock.imagery_opacity
+    dock, controls, events = adjusting
+    opacity = controls.opacity
     # Set in QGIS to something between two steps of this slider: said as it is.
     dock.set_imagery_opacity(0.37)
     assert opacity.value.text() == "37%" and opacity.slider.value() == 7
@@ -714,3 +714,22 @@ def test_the_opacity_slider_shows_the_layers_and_reports_only_its_own_moves(adju
     dock.set_imagery_opacity(None)
     assert not opacity.isEnabled() and opacity.value.text() == "100%"
     assert len(events) == 1
+
+
+def test_the_opacity_slider_folds_away_with_the_adjustments(adjusting):
+    from qgis_label_client.core.imagetone import Adjustments
+
+    dock, controls, events = adjusting
+    group = controls._group
+    assert controls.opacity.parentWidget() is group
+    # Folded, the heading is all there is to say why the imagery looks faded.
+    dock.set_imagery_opacity(0.4)
+    assert group.title() == "Image adjustments · Auto, 40% opacity"
+    dock.set_image_adjustments(Adjustments(brightness=0.15))
+    assert group.title() == "Image adjustments · Auto, adjusted, 40% opacity"
+    # Reset is for the image adjustments: the opacity is the layer's.
+    controls.reset_button.click()
+    assert group.title() == "Image adjustments · Auto, 40% opacity"
+    assert controls.opacity.slider.value() == 8 and events == [Adjustments()]
+    dock.set_imagery_opacity(None)
+    assert group.title() == "Image adjustments · Auto"

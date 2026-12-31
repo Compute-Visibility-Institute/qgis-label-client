@@ -1,5 +1,5 @@
 """The panel's controls for how the combined imagery layer looks: the "Image adjustments"
-section and the opacity slider.
+section, with the opacity slider at the end of it.
 
 View only, like the panel they sit in (:mod:`.dockwidget`): they show what they are handed
 and report what somebody did. What an adjustment does to the pixels is in
@@ -63,8 +63,20 @@ def _slider(name: str, low: int, parent: QWidget) -> PanelSlider:
     return slider
 
 
+def _add_slider(
+    layout: QVBoxLayout, title: str, slider: PanelSlider, value: QLabel, parent: QWidget
+) -> None:
+    """The slider under its title, with what it is set to at the other end of that line."""
+    head = QHBoxLayout()
+    head.addWidget(QLabel(title, parent), 1)
+    head.addWidget(value)
+    layout.addLayout(head)
+    layout.addWidget(slider)
+
+
 class ImageAdjustments(QObject):
-    """Auto balance, the four sliders, Reset and "Hold to see original", in ``group``.
+    """Auto balance, the four sliders, Reset and "Hold to see original", in ``group``, and
+    under them the layer's opacity, which is no part of the setting: neither button changes it.
 
     One setting for every image in the combined layer. ``group``'s title says what is on.
     """
@@ -78,6 +90,7 @@ class ImageAdjustments(QObject):
         super().__init__(group)
         self.adjustments = DEFAULT_ADJUSTMENTS
         self._showing = False
+        self._shown_opacity = 1.0
         self._group = group
         layout = QVBoxLayout(group)
 
@@ -97,16 +110,15 @@ class ImageAdjustments(QObject):
             slider.setToolTip(_SLIDER_HELP[name])
             slider.valueChanged.connect(lambda step, name=name: self._moved(name, step))
             value = QLabel(group)
-            head = QHBoxLayout()
-            head.addWidget(QLabel(title, group), 1)
-            head.addWidget(value)
-            layout.addLayout(head)
-            layout.addWidget(slider)
+            _add_slider(layout, title, slider, value, group)
             self.sliders[name], self.values[name] = slider, value
 
         buttons = QHBoxLayout()
         self.reset_button = QPushButton("Reset", group)
-        self.reset_button.setToolTip("Auto balance on, and every slider back to its middle.")
+        self.reset_button.setToolTip(
+            "Auto balance on, and the sliders above back to their middle. The opacity stays "
+            "as it is."
+        )
         self.reset_button.clicked.connect(lambda: self._change(DEFAULT_ADJUSTMENTS))
         buttons.addWidget(self.reset_button)
         self.original_button = QPushButton("Hold to see original", group)
@@ -117,6 +129,9 @@ class ImageAdjustments(QObject):
         self.original_button.released.connect(lambda: self.originalHeld.emit(False))
         buttons.addWidget(self.original_button)
         layout.addLayout(buttons)
+
+        self.opacity = OpacitySlider(group)
+        layout.addWidget(self.opacity)
         self.show(DEFAULT_ADJUSTMENTS)
 
     def show(self, adjustments: Adjustments) -> None:
@@ -131,9 +146,19 @@ class ImageAdjustments(QObject):
                 self.values[name].setText(slider_text(name, position))
         finally:
             self._showing = False
-        self._group.setTitle(f"{ADJUST_TITLE} · {summary(adjustments)}")
+        self._say_what_is_on()
         self.reset_button.setEnabled(adjustments != DEFAULT_ADJUSTMENTS)
         self.original_button.setEnabled(adjustments != AS_DELIVERED)
+
+    def show_opacity(self, opacity: float | None) -> None:
+        """Set the opacity slider to this, reporting nothing. ``None`` with no layer."""
+        self.opacity.show_opacity(opacity)
+        self._shown_opacity = 1.0 if opacity is None else opacity
+        self._say_what_is_on()
+
+    def _say_what_is_on(self) -> None:
+        said = summary(self.adjustments, self._shown_opacity)
+        self._group.setTitle(f"{ADJUST_TITLE} · {said}")
 
     def _change(self, adjustments: Adjustments) -> None:
         self.show(adjustments)
@@ -160,14 +185,9 @@ class OpacitySlider(QWidget):
         self.slider = _slider("Imagery opacity", 0, self)
         self.slider.valueChanged.connect(self._moved)
         self.value = QLabel(self)
-        # As wide as it gets, so the slider does not move under the mouse as it is dragged.
-        self.value.setMinimumWidth(self.value.fontMetrics().horizontalAdvance("100%"))
-        self.value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        layout = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel("Opacity", self))
-        layout.addWidget(self.slider, 1)
-        layout.addWidget(self.value)
+        _add_slider(layout, "Opacity", self.slider, self.value, self)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.show_opacity(None)
 

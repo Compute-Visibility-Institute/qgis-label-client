@@ -174,6 +174,10 @@ def test_the_section_and_its_sliders_say_what_is_set():
     assert imagetone.summary(Adjustments(gamma=0.1)) == "Auto, adjusted"
     assert imagetone.summary(replace(AS_DELIVERED, gamma=0.1)) == "Adjusted"
     assert imagetone.summary(AS_DELIVERED) == "As delivered"
+    # A faded layer is said too, since the slider that says so is folded away.
+    assert imagetone.summary(DEFAULT_ADJUSTMENTS, 0.4) == "Auto, 40% opacity"
+    assert imagetone.summary(AS_DELIVERED, 0.0) == "As delivered, 0% opacity"
+    assert imagetone.summary(AS_DELIVERED, 1.0) == "As delivered"
     words = [
         imagetone.slider_text(*each)
         for each in (("gamma", 0), ("gamma", 1), ("contrast", 0.35), ("saturation", 0))
