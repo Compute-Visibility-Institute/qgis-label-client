@@ -4,7 +4,7 @@ qgisMinimumVersion=3.44
 qgisMaximumVersion=4.99
 supportsQt6=True
 description=Connect QGIS to an OGC API - Features labeling backend with Google sign-in, editable class layers and original attribute columns on supported servers, local edit recovery, and historical views.
-version=0.6.0
+version=0.7.0
 author=Compute Visibility Institute
 email=opensource@example.org
 
@@ -37,7 +37,9 @@ about=Connects QGIS to a labeling platform that serves OGC API - Features (Parts
       tick them on or off and drag them into order; footprints of every capture; and an
       on-disk cache capped at 1 GB that is emptied on sign-out;
     * shows the PlanetScope images requested in the web viewer in the same layer,
-      footprints and list, each off until it is ticked.
+      footprints and list, each off until it is ticked;
+    * adjusts how the imagery layer is drawn, as the web viewer does: auto balance,
+      brightness, contrast, saturation, gamma and opacity.
     .
     Licensed under GPL v2 or later, as required for QGIS plugins. Account credentials stay
     in the QGIS authentication database. The backend URL is configurable.
