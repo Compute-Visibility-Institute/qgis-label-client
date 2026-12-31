@@ -85,6 +85,26 @@ def test_loading_into_an_open_project_reads_its_image_choices(fake_iface, monkey
     plugin.unload()
 
 
+def test_the_image_adjustments_somebody_set_are_there_the_next_time(fake_iface):
+    from qgis_label_client.core.imagetone import AS_DELIVERED, DEFAULT_ADJUSTMENTS, Adjustments
+
+    plugin = LabelClientPlugin(fake_iface)
+    plugin.initGui()
+    stack = plugin.imagery.stack
+    assert stack._drawn_with == plugin.dock.image_adjustments.adjustments == DEFAULT_ADJUSTMENTS
+    chosen = Adjustments(auto=False, contrast=0.25)
+    plugin.dock.image_adjustments._change(chosen)
+    # Held off to see the original, which is nothing to keep.
+    plugin.dock.imageryOriginalHeld.emit(True)
+    assert stack._drawn_with == AS_DELIVERED
+    plugin.unload()
+    again = LabelClientPlugin(fake_iface)
+    again.initGui()
+    assert again.imagery.stack._drawn_with == chosen
+    assert again.dock.image_adjustments.adjustments == chosen
+    again.unload()
+
+
 def test_every_attachment_registers_a_teardown(fake_iface):
     plugin = LabelClientPlugin(fake_iface)
     plugin.initGui()
@@ -106,6 +126,8 @@ def test_every_attachment_registers_a_teardown(fake_iface):
         "imagery source writer",
         "imagery valid-time source",
         "imagery list layer removals",
+        "imagery opacity on added layers",
+        "imagery opacity changes",
         "menu: connection prompt",
         "menu: Unpushed edits…",
         "pending layer additions",

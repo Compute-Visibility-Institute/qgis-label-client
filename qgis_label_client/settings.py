@@ -118,6 +118,10 @@ DEFAULTS: dict[str, Any] = {
     # Ceiling, in MB, of the on-disk cache of streamed imagery chunks. Least recently
     # used chunks are evicted past it, and the whole cache is removed on sign-out.
     "imagery_cache_mb": 1024,
+    # Image adjustments: how bright and colourful the combined imagery layer is drawn, as
+    # JSON (core.imagetone). Somebody's own, for every project they open, as the web viewer
+    # keeps it for every visit. Empty: Auto balance alone.
+    "image_adjustments": "",
     # What this deployment can do. Read once before a publish run, to find out whether the
     # backend offers the atomic bulk create and, if it does, the two numbers needed to
     # chunk against it. Same namespace argument as the three paths above.

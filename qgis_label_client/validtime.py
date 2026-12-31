@@ -80,7 +80,8 @@ def current_stack(project: QgsProject | None = None) -> RasterStack:
     VISIBILITY IS PART OF THE QUESTION. A raster that is loaded but unchecked is not being
     traced from, and letting it vote would make the default follow a scene nobody is
     looking at -- the exact failure this whole mechanism exists to prevent, arrived at by
-    a different route.
+    a different route. A raster faded to nothing is the same: the Opacity slider at 0% is a
+    way to trace from what is under the imagery layer. One that shows at all still votes.
 
     ``layerOrder()`` rather than the tree's own order, because a project using the custom
     layer order panel draws in an order that does not match the legend. What the analyst
@@ -101,7 +102,7 @@ def current_stack(project: QgsProject | None = None) -> RasterStack:
     for layer in root.layerOrder():
         if layer is None or layer.type() != Qgis.LayerType.Raster:
             continue
-        if not visible.get(layer.id(), False):
+        if not visible.get(layer.id(), False) or layer.opacity() <= 0:
             continue
         if layer.customProperty(MOSAIC_PROPERTY, ""):
             # The combined layer: the date is that of the image it draws under the

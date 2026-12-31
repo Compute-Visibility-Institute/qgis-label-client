@@ -600,3 +600,117 @@ def test_the_zoom_of_a_view_is_the_one_qgis_draws_it_from(qgis_app, crs, part, d
 
     streaming = _streaming_at(crs, rules.zoom_resolution(14) * part, dense)
     assert streaming._view_zoom() == zoom
+
+
+# --- image adjustments and opacity -----------------------------------------------------------
+
+
+@pytest.fixture
+def adjusting(dock):
+    from qgis_label_client.core.imagetone import DEFAULT_ADJUSTMENTS
+
+    events: list = []
+    dock.set_image_adjustments(DEFAULT_ADJUSTMENTS)
+    dock.set_imagery_opacity(1.0)
+    dock.imageryAdjusted.connect(events.append)
+    dock.imageryOriginalHeld.connect(events.append)
+    dock.imageryOpacityChanged.connect(events.append)
+    yield dock, dock.image_adjustments, events
+    for signal in (dock.imageryAdjusted, dock.imageryOriginalHeld, dock.imageryOpacityChanged):
+        signal.disconnect(events.append)
+
+
+def test_the_adjustments_start_folded_with_what_is_on_in_the_heading(adjusting):
+    from qgis_label_client.core.imagetone import AS_DELIVERED, Adjustments
+
+    dock, controls, events = adjusting
+    group = controls._group
+    assert group.title() == "Image adjustments · Auto" and group.isCollapsed()
+    assert not controls.reset_button.isEnabled() and controls.original_button.isEnabled()
+    dock.set_image_adjustments(Adjustments(brightness=0.15, saturation=-0.1, gamma=1.0))
+    assert group.title() == "Image adjustments · Auto, adjusted"
+    values = {name: label.text() for name, label in controls.values.items()}
+    assert values == {
+        "brightness": "+15",
+        "contrast": "0",
+        "saturation": "\N{MINUS SIGN}10",
+        "gamma": "3.00",
+    }
+    dock.set_image_adjustments(AS_DELIVERED)
+    assert group.title() == "Image adjustments · As delivered"
+    assert controls.reset_button.isEnabled() and not controls.original_button.isEnabled()
+    # Showing what is set is not setting it.
+    assert events == []
+    # The name its folded state is kept under does not change with what is on.
+    assert group.objectName() == "cvi_image_adjustments"
+
+
+def test_every_adjustment_is_reported_once_with_all_the_others(adjusting):
+    from qgis_label_client.core.imagetone import DEFAULT_ADJUSTMENTS, Adjustments
+
+    _dock, controls, events = adjusting
+    controls.sliders["contrast"].setValue(5)
+    controls.auto.click()
+    controls.sliders["gamma"].setValue(-20)
+    assert events == [
+        Adjustments(contrast=0.25),
+        Adjustments(auto=False, contrast=0.25),
+        Adjustments(auto=False, contrast=0.25, gamma=-1.0),
+    ]
+    events.clear()
+    controls.reset_button.click()
+    assert events == [DEFAULT_ADJUSTMENTS]
+    assert [slider.value() for slider in controls.sliders.values()] == [0, 0, 0, 0]
+    assert controls.auto.isChecked()
+
+
+def test_the_original_is_asked_for_while_the_button_is_down(adjusting):
+    from qgis.PyQt.QtTest import QTest
+
+    _dock, controls, events = adjusting
+    button = controls.original_button
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    assert events == [True]
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+    assert events == [True, False]
+    events.clear()
+    QTest.keyPress(button, Qt.Key.Key_Space)
+    assert events == [True]
+    QTest.keyRelease(button, Qt.Key.Key_Space)
+    assert events == [True, False]
+
+
+def test_the_mouse_wheel_scrolls_the_panel_and_moves_no_slider(adjusting):
+    from qgis.PyQt.QtGui import QWheelEvent
+
+    dock, controls, events = adjusting
+    for slider in (*controls.sliders.values(), dock.imagery_opacity.slider):
+        before = slider.value()
+        wheel = QWheelEvent(
+            QPointF(5, 5),
+            QPointF(slider.mapToGlobal(QPoint(5, 5))),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QCoreApplication.sendEvent(slider, wheel)
+        assert slider.value() == before and not wheel.isAccepted()
+    assert events == []
+
+
+def test_the_opacity_slider_shows_the_layers_and_reports_only_its_own_moves(adjusting):
+    dock, _controls, events = adjusting
+    opacity = dock.imagery_opacity
+    # Set in QGIS to something between two steps of this slider: said as it is.
+    dock.set_imagery_opacity(0.37)
+    assert opacity.value.text() == "37%" and opacity.slider.value() == 7
+    assert opacity.isEnabled() and events == []
+    opacity.slider.setValue(9)
+    assert events == [0.45]
+    # With no imagery layer there is nothing to set.
+    dock.set_imagery_opacity(None)
+    assert not opacity.isEnabled() and opacity.value.text() == "100%"
+    assert len(events) == 1

@@ -20,8 +20,9 @@ OCTOBER = datetime(2026, 10, 3, 3, 12, 0, tzinfo=timezone.utc)
 
 
 class FakeLayer:
-    def __init__(self, layer_id, name, captured_at=None, raster=True):
+    def __init__(self, layer_id, name, captured_at=None, raster=True, opacity=1.0):
         self._id = layer_id
+        self._opacity = opacity
         self._name = name
         self._type = Qgis.LayerType.Raster if raster else Qgis.LayerType.Vector
         self.properties = {}
@@ -37,6 +38,9 @@ class FakeLayer:
 
     def type(self):
         return self._type
+
+    def opacity(self):
+        return self._opacity
 
     def customProperty(self, key, default=""):  # noqa: N802 - Qt naming
         return self.properties.get(key, default)
@@ -96,6 +100,21 @@ def test_an_unchecked_layer_does_not_vote() -> None:
         ]
     )
     assert current_stack(project).top_dated().captured_at == APRIL
+
+
+def test_a_layer_faded_to_nothing_does_not_vote() -> None:
+    """The panel's Opacity slider at 0% shows what is under the imagery, to trace from.
+
+    One that still shows, however faintly, is on screen like any other.
+    """
+    for opacity, expected in ((0.0, APRIL), (0.05, OCTOBER)):
+        project = FakeProject(
+            [
+                FakeNode(FakeLayer("october", "WV03 03OCT26", OCTOBER, opacity=opacity)),
+                FakeNode(FakeLayer("april", "WV03 26APR21", APRIL)),
+            ]
+        )
+        assert current_stack(project).top_dated().captured_at == expected
 
 
 def test_vector_layers_are_not_imagery() -> None:

@@ -6,6 +6,22 @@ most recent entries into `metadata.txt` at release time.
 
 ## [Unreleased]
 
+### Added
+
+- **Image adjustments**, the web viewer's, folded in the **Imagery** section above
+  **Images in view**: **Auto balance**, **Brightness**, **Contrast**, **Saturation** and
+  **Gamma** sliders, **Reset** and **Hold to see original**. They change how every image in
+  the *CVI imagery* layers is drawn, PlanetScope's included; the same settings draw the
+  same picture as on the web. Separate image layers keep QGIS's own styling, and the files
+  are not changed.
+  - **Auto balance is on until you switch it off**, as on the web, so the imagery looks
+    different after this update. It balances each image by its own pixels: with it on, do
+    not compare how bright a place is between two dates.
+  - The layer is drawn again when a slider pauses, without downloading the images again.
+  - The setting is kept in your QGIS profile, for every project.
+- **Opacity** slider over **Images in view**: the imagery layer's own opacity in QGIS, saved
+  with the project. An image layer at 0% no longer gives a new label its valid-from date.
+
 ### Changed
 
 - **PlanetScope images are drawn in the imagery layer and listed with the purchased
