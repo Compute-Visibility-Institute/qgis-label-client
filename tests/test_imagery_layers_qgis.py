@@ -184,3 +184,134 @@ def test_a_project_of_version_0_6_0_loses_its_planetscope_layers_and_entries(ima
     assert list(project.mapLayers()) == [kept_id]
     (said,) = imagery.messages
     assert "CVI PlanetScope · Visual; PlanetScope footprints" in said
+
+
+class _Files:
+    """In place of the stream service: one small made-up image for each capture, counting
+    what is read of it. Nothing is signed, fetched or kept on disk."""
+
+    def __init__(self, images: dict[str, bytes]) -> None:
+        self.images = images
+        self.reads: list[str] = []
+
+    def check_open(self) -> None:
+        return
+
+    def size(self, ref) -> int:
+        return len(self.images[ref.capture_id])
+
+    def read(self, ref, first: int, last: int) -> bytes:
+        self.reads.append(ref.capture_id)
+        return self.images[ref.capture_id][first : last + 1]
+
+
+def _flat_image(colour, box) -> bytes:
+    """A flat-coloured GeoTIFF over ``box`` (degrees), as bytes. Made here, never a file."""
+    from osgeo import gdal, osr
+
+    from qgis_label_client.core import imagerysource as rules
+
+    x0, y1, _x, _y = rules.tile_bounds_3857(20, *rules.tile_at(box[0], box[1], 20))
+    x1, _y, _x, y0 = rules.tile_bounds_3857(20, *rules.tile_at(box[2], box[3], 20))
+    path, size = "/vsimem/imagery-layers-flat.tif", 512
+    dataset = gdal.GetDriverByName("GTiff").Create(
+        path, size, size, 3, gdal.GDT_Byte, options=["TILED=YES"]
+    )
+    dataset.SetGeoTransform((x0, (x1 - x0) / size, 0.0, y0, 0.0, (y1 - y0) / size))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(3857)
+    dataset.SetProjection(srs.ExportToWkt())
+    for band, value in enumerate(colour, start=1):
+        dataset.GetRasterBand(band).Fill(value)
+    dataset = None
+    handle = gdal.VSIFOpenL(path, "rb")
+    try:
+        return bytes(gdal.VSIFReadL(1, gdal.VSIStatL(path).size, handle))
+    finally:
+        gdal.VSIFCloseL(handle)
+        gdal.Unlink(path)
+
+
+def _on_the_map(layer, box) -> tuple[int, ...]:
+    """The colour in the middle of a small map of ``box`` with only this layer on it."""
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsMapRendererSequentialJob,
+        QgsMapSettings,
+        QgsProject,
+        QgsRectangle,
+    )
+    from qgis.PyQt.QtCore import QSize
+    from qgis.PyQt.QtGui import QColor
+
+    mercator = QgsCoordinateReferenceSystem("EPSG:3857")
+    degrees = QgsCoordinateReferenceSystem("EPSG:4326")
+    middle = QgsRectangle(*box).scaled(0.2)
+    settings = QgsMapSettings()
+    settings.setLayers([layer])
+    settings.setDestinationCrs(mercator)
+    settings.setOutputSize(QSize(64, 64))
+    settings.setBackgroundColor(QColor(255, 255, 255))
+    settings.setExtent(
+        QgsCoordinateTransform(degrees, mercator, QgsProject.instance()).transform(middle)
+    )
+    job = QgsMapRendererSequentialJob(settings)
+    job.start()
+    job.waitForFinished()
+    return job.renderedImage().pixelColor(32, 32).getRgb()[:3]
+
+
+def test_adjustments_and_opacity_change_the_map_without_reading_the_image_again(imagery):
+    """The whole way: a slider, the tiles the local server draws, the map QGIS draws."""
+    from qgis_label_client.core.imageryproxy import ImageryProxy
+    from qgis_label_client.core.imagetone import AS_DELIVERED, DEFAULT_ADJUSTMENTS, Adjustments
+
+    streaming, stack = imagery.streaming, imagery.stack
+    box = BOUGHT.bounds
+    files = _Files({BOUGHT.capture_id: _flat_image((40, 60, 80), box)})
+    proxy = ImageryProxy(files, tiles=streaming._render_tile)
+    streaming._service, streaming._proxy = files, proxy
+    shown: list = []
+    # Neither the settings nor the disk cache of whoever runs this.
+    streaming.plugin.settings = SimpleNamespace(set=lambda _key, _value: None)
+    streaming._cache_store = SimpleNamespace()
+    streaming.plugin.dock = SimpleNamespace(
+        set_imagery_opacity=shown.append, set_imagery_rows=lambda *_args: None
+    )
+    streaming.plugin.dock.select_imagery_rows = lambda _ids: None
+    imagery.project.layersAdded.connect(stack._watch_opacity)
+    try:
+        stack._add_mosaic_layer("visual")
+        (layer,) = stack.mosaic_layers()
+        assert shown[-1] == 1.0
+        auto = _on_the_map(layer, box)
+        assert auto != (40, 60, 80) and min(auto) > 40
+        reads = len(files.reads)
+        assert reads > 0
+        stack.set_adjustments(AS_DELIVERED)
+        assert _on_the_map(layer, box) == (40, 60, 80)
+        stack.set_adjustments(Adjustments(auto=False, brightness=0.4))
+        assert _on_the_map(layer, box) == (91, 111, 131)
+        stack.set_adjustments(DEFAULT_ADJUSTMENTS)
+        assert _on_the_map(layer, box) == auto
+        stack.hold_original(True)
+        assert _on_the_map(layer, box) == (40, 60, 80)
+        assert len(files.reads) == reads
+        # Half of it, over a white map; saved with the project, and kept when the layer is
+        # drawn from new tiles.
+        imagery.project.setDirty(False)
+        stack.set_opacity(0.5)
+        assert imagery.project.isDirty() and shown[-1] == 0.5
+        for drawn, value in zip(_on_the_map(layer, box), (40, 60, 80), strict=True):
+            assert abs(drawn - (255 + value) / 2) <= 2
+        stack.hold_original(False)
+        assert layer.opacity() == 0.5
+        # As the Layer Styling panel sets it: on the renderer.
+        layer.renderer().setOpacity(0.25)
+        layer.emitStyleChanged()
+        assert shown[-1] == 0.25
+        stack._unwatch_opacity()
+    finally:
+        imagery.project.layersAdded.disconnect(stack._watch_opacity)
+        proxy.close()

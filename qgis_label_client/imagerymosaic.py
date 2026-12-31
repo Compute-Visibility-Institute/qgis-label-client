@@ -1,10 +1,14 @@
 """Drawing one tile of the combined imagery layer with GDAL.
 
 Each tile is a 256 x 256 Web Mercator PNG with transparency. The images under it are
-warped into it one after another, bottom first, so the newest -- warped last -- ends up
-on top, and transparent where no image has pixels, so the basemap shows through. Images
-an image over them hides in the whole tile are not opened at all, unless that image
-cannot be drawn or leaves any of the tile clear.
+warped one after another, bottom first, each into a picture of its own; that is drawn in
+its image's tone (:mod:`.core.imagetone`) and laid over what is there, so the newest ends
+up on top, and the tile is transparent where no image has pixels, so the basemap shows
+through. Images an image over them hides in the whole tile are not opened at all, unless
+that image cannot be drawn or leaves any of the tile clear.
+
+The pictures can be kept as read, without a tone, so that a tile whose tone alone changed
+is drawn again without GDAL reading anything.
 
 WHAT GDAL READS
 
@@ -22,12 +26,17 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Hashable, Sequence
 
-from .core.imagerysource import TILE_SIZE
+from .core.imagerysource import TILE_SIZE, TileMemory
+from .core.imagetone import Tone, apply_tone
 
 _EMPTY: bytes | None = None
 _EMPTY_LOCK = threading.Lock()
+
+#: The alpha of a picture that fills the tile, and of one that leaves all of it clear.
+_OPAQUE = b"\xff" * (TILE_SIZE * TILE_SIZE)
+_CLEAR = bytes(TILE_SIZE * TILE_SIZE)
 
 
 def _gdal():
@@ -59,7 +68,9 @@ def _png(dataset) -> bytes:
     gdal, _osr = _gdal()
     name = f"/vsimem/cvi-imagery-tile-{uuid.uuid4().hex}.png"
     try:
-        gdal.GetDriverByName("PNG").CreateCopy(name, dataset)
+        # Lightly compressed: a tile goes no further than this computer, and encoding it is
+        # most of the work of drawing one again for a slider.
+        gdal.GetDriverByName("PNG").CreateCopy(name, dataset, options=["ZLEVEL=1"])
         handle = gdal.VSIFOpenL(name, "rb")
         if handle is None:
             raise RuntimeError("the PNG encoder wrote nothing")
@@ -91,6 +102,9 @@ def render(
     hidden: Collection[int] = (),
     failed: list[int] | None = None,
     drawn: list[int] | None = None,
+    tone: Callable[[int], Tone | None] | None = None,
+    kept: TileMemory | None = None,
+    keys: Sequence[Hashable] = (),
 ) -> bytes | None:
     """The tile at ``bounds`` (EPSG:3857) drawn from ``sources``, bottom first.
 
@@ -108,24 +122,68 @@ def render(
     given, with those whose pixels went into the tile. A source that opened and gave the
     tile nothing is in neither: the tile lies in its box and outside its pixels, and
     says nothing of whether they can be read.
+
+    ``tone`` gives the tone to draw the source at an index with, or ``None`` for as it was
+    delivered; it is asked only for a source with pixels in the tile. ``kept``, when given,
+    holds what was read of each source here, under its key in ``keys``: found there, a
+    source is not opened, and one that is read is put there. One that failed is not.
     """
     gdal, _osr = _gdal()
+
+    def read(index: int) -> bytes | None:
+        found = kept.get(keys[index]) if kept is not None else None
+        if found is None:
+            found = _picture(sources[index], bounds)
+            if kept is not None and found is not None:
+                kept.put(keys[index], found)
+        return found
+
     gdal.PushErrorHandler("CPLQuietErrorHandler")
     try:
         undrawn: list[int] = []
-        read: list[int] = []
+        used: list[int] = []
         body: bytes | object | None = _REDRAW
+        everything = range(len(sources))
         if cover is not None and hidden and 0 <= cover < len(sources):
-            body = _draw(sources, bounds, undrawn, read, skip=frozenset(hidden), cover=cover)
+            seen = [index for index in everything if index not in hidden]
+            body = _draw(seen, bounds, read, tone, undrawn, used, cover=cover)
         if body is _REDRAW:
             undrawn.clear()
-            read.clear()
-            body = _draw(sources, bounds, undrawn, read)
+            used.clear()
+            body = _draw(everything, bounds, read, tone, undrawn, used)
         if failed is not None:
             failed.extend(undrawn)
         if drawn is not None:
-            drawn.extend(read)
+            drawn.extend(used)
         return body  # type: ignore[return-value]
+    finally:
+        gdal.PopErrorHandler()
+
+
+def whole(source: str) -> bytes | None:
+    """The whole of an image, small and out of proportion, as planes ``TILE_SIZE`` pixels a
+    side: enough to judge its brightness by. ``None`` when it cannot be read.
+
+    GDAL takes it from one of the image's smallest pyramid levels, so little is fetched.
+    """
+    gdal, osr = _gdal()
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(3857)
+    gdal.PushErrorHandler("CPLQuietErrorHandler")
+    try:
+        dataset = gdal.OpenEx(source, gdal.OF_RASTER | gdal.OF_READONLY)
+        if dataset is None:
+            return None
+        # Nothing is warped here: this only works out where the image lies.
+        outline = gdal.AutoCreateWarpedVRT(dataset, None, srs.ExportToWkt())
+        if outline is None:
+            return None
+        west, across, _, north, _, down = outline.GetGeoTransform()
+        east, south = west + across * outline.RasterXSize, north + down * outline.RasterYSize
+        outline = dataset = None
+        return _picture(source, (west, south, east, north))
+    except RuntimeError:  # raised instead of None when GDAL's exceptions are on
+        return None
     finally:
         gdal.PopErrorHandler()
 
@@ -135,68 +193,86 @@ def render(
 _REDRAW = object()
 
 
-def _pixels(canvas) -> bytes | None:
-    """The tile as drawn so far, to tell whether a source put anything into it."""
-    try:
-        data = canvas.ReadRaster()
-    except RuntimeError:  # raised instead of None when GDAL's exceptions are on
-        return None
-    return bytes(data) if data is not None else None
+def _alpha(planes: bytes) -> bytes:
+    return planes[3 * TILE_SIZE * TILE_SIZE :]
 
 
-def _draw(
-    sources: Sequence[str],
-    bounds: tuple[float, float, float, float],
-    undrawn: list[int],
-    read: list[int],
-    *,
-    skip: frozenset[int] = frozenset(),
-    cover: int | None = None,
-) -> bytes | object | None:
+def _picture(source: str, bounds: tuple[float, float, float, float]) -> bytes | None:
+    """One image by itself at ``bounds``, as delivered: its planes (:mod:`.core.imagetone`).
+    Empty when it has no pixels there, ``None`` when it cannot be opened or read."""
     gdal, _osr = _gdal()
-    canvas = _canvas(bounds, TILE_SIZE)
-    drew = False
     options = gdal.WarpOptions(
         dstAlpha=True,
         resampleAlg="bilinear",
         warpOptions=["SKIP_NOSOURCE=YES"],
     )
-    for index, source in enumerate(sources):
-        if index in skip:
-            continue
-        warped = False
-        try:
-            dataset = gdal.OpenEx(source, gdal.OF_RASTER | gdal.OF_READONLY)
-        except RuntimeError:
-            dataset = None
-        before = None
-        if dataset is not None:
-            before = _pixels(canvas)
-            try:
-                # Into a dataset, Warp answers 1 or 0; a failed read is 0, not None,
-                # unless GDAL's exceptions are on, when it raises instead.
-                warped = bool(gdal.Warp(canvas, dataset, options=options))
-            except RuntimeError:
-                warped = False
-            finally:
-                dataset = None
-        if not warped:
+    try:
+        dataset = gdal.OpenEx(source, gdal.OF_RASTER | gdal.OF_READONLY)
+        if dataset is None:
+            return None
+        canvas = _canvas(bounds, TILE_SIZE)
+        # Into a dataset, Warp answers 1 or 0; a failed read is 0, not None, unless GDAL's
+        # exceptions are on, when it raises instead. Where the bounds are outside the
+        # source's pixels it reads none and still answers 1.
+        if not gdal.Warp(canvas, dataset, options=options):
+            return None
+        planes = canvas.ReadRaster()
+    except RuntimeError:
+        return None
+    if planes is None:
+        return None
+    planes = bytes(planes)
+    return planes if _alpha(planes) != _CLEAR else b""
+
+
+def _dataset(planes: bytes, bounds: tuple[float, float, float, float]):
+    canvas = _canvas(bounds, TILE_SIZE)
+    canvas.WriteRaster(0, 0, TILE_SIZE, TILE_SIZE, planes)
+    return canvas
+
+
+def _over(below: bytes, above: bytes, bounds: tuple[float, float, float, float]) -> bytes:
+    """One picture of the tile laid over another, by GDAL: the same grid, pixel for pixel,
+    blended where the one above is neither clear nor opaque."""
+    gdal, _osr = _gdal()
+    canvas = _dataset(below, bounds)
+    options = gdal.WarpOptions(dstAlpha=True, resampleAlg="near")
+    gdal.Warp(canvas, _dataset(above, bounds), options=options)
+    return bytes(canvas.ReadRaster())
+
+
+def _draw(
+    indices: Collection[int],
+    bounds: tuple[float, float, float, float],
+    read: Callable[[int], bytes | None],
+    tone: Callable[[int], Tone | None] | None,
+    undrawn: list[int],
+    used: list[int],
+    *,
+    cover: int | None = None,
+) -> bytes | object | None:
+    """The tile from the sources at ``indices``. With ``cover``, others were left out."""
+    pictures: list[tuple[int, bytes]] = []
+    for index in indices:
+        picture = read(index)
+        if picture is None:
             undrawn.append(index)
             if index == cover:
                 return _REDRAW
-        elif before is not None and _pixels(canvas) != before:
-            # Read, and seen to be. Where the tile is outside the source's pixels Warp
-            # reads none and still answers 1: that is no word on whether they can be read.
-            read.append(index)
-        drew = drew or warped
-    if not drew:
-        return None
-    alpha = canvas.GetRasterBand(4)
-    minimum, maximum = alpha.ComputeRasterMinMax(False)
-    if skip and minimum < 255:
+        elif picture:
+            used.append(index)
+            if _alpha(picture) == _OPAQUE:
+                # Nothing under it shows, so none of that needs a tone, or laying out.
+                pictures.clear()
+            pictures.append((index, picture))
+    tile: bytes | None = None
+    for index, picture in pictures:
+        toned = tone(index) if tone is not None else None
+        if toned is not None:
+            picture = apply_tone(picture, toned)
+        tile = picture if tile is None else _over(tile, picture, bounds)
+    if cover is not None and (tile is None or _alpha(tile) != _OPAQUE):
         # The outline said the image over the others fills this tile, and its pixels do
         # not: they stop short of it, or it is clear inside. What is under may show.
         return _REDRAW
-    if maximum <= 0:
-        return None
-    return _png(canvas)
+    return _png(_dataset(tile, bounds)) if tile is not None else None

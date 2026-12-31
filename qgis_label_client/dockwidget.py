@@ -63,8 +63,10 @@ from .core.asof import AsOfMechanism
 from .core.collections import CollectionGroup
 from .core.imagerylist import ImageRow, summary
 from .core.imagerysource import ASSET_LABELS, DEFAULT_ASSET, STREAM_LIMIT
+from .core.imagetone import Adjustments
 from .core.registry import ClassRegistry
 from .core.tracks import Track, resolve
+from .imageryadjust import ADJUST_TITLE, ImageAdjustments, OpacitySlider
 from .settings import PLACEHOLDER_API_URL
 
 #: Item data role carrying a collection id on a list row.
@@ -520,6 +522,11 @@ class LabelClientDock(QDockWidget):
     imageryShowAllRequested = pyqtSignal()
     #: Forget every choice about images and the order dragged: back to newest on top.
     imageryResetChoicesRequested = pyqtSignal()
+    #: The image adjustments changed (core.imagetone.Adjustments), or are held off (True)
+    #: to see the images as delivered; and the imagery layer's opacity, from 0 to 1.
+    imageryAdjusted = pyqtSignal(object)
+    imageryOriginalHeld = pyqtSignal(bool)
+    imageryOpacityChanged = pyqtSignal(float)
     #: A row of "Images in view" ticked (True) or unticked: its capture id.
     imageryImageToggled = pyqtSignal(str, bool)
     #: Rows of "Images in view" dropped in a new order: their capture ids, top first.
@@ -861,9 +868,18 @@ class LabelClientDock(QDockWidget):
         everything.addWidget(self.imagery_reset_button)
         layout.addLayout(everything)
 
+        adjustments = _collapsible(ADJUST_TITLE, group, collapsed=True)
+        self.image_adjustments = ImageAdjustments(adjustments)
+        self.image_adjustments.changed.connect(self.imageryAdjusted)
+        self.image_adjustments.originalHeld.connect(self.imageryOriginalHeld)
+        layout.addWidget(adjustments)
+
         heading = QLabel("<b>Images in view</b>", group)
         heading.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(heading)
+        self.imagery_opacity = OpacitySlider(group)
+        self.imagery_opacity.changed.connect(self.imageryOpacityChanged)
+        layout.addWidget(self.imagery_opacity)
         self.imagery_view = ImagesInView(group)
         self.imagery_view.imageToggled.connect(self.imageryImageToggled)
         self.imagery_view.orderChanged.connect(self.imageryOrderChanged)
@@ -892,6 +908,14 @@ class LabelClientDock(QDockWidget):
 
     def set_imagery_cache(self, message: str) -> None:
         self.imagery_cache_label.setText(message)
+
+    def set_image_adjustments(self, adjustments: Adjustments) -> None:
+        """Set the Image adjustments controls, reporting nothing."""
+        self.image_adjustments.show(adjustments)
+
+    def set_imagery_opacity(self, opacity: float | None) -> None:
+        """Set the opacity slider, reporting nothing. ``None`` with no imagery layer."""
+        self.imagery_opacity.show_opacity(opacity)
 
     # --- images in view -------------------------------------------------------
 

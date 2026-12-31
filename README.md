@@ -554,6 +554,31 @@ and listed in one list; what differs for a PlanetScope image is under
 - **Reset to defaults** forgets every image turned on or off and the order dragged: newest
   images on top again, and those wholly under newer ones, and the PlanetScope images, off
   and not downloaded. It is the way back after Show all images, too.
+- **Image adjustments**, folded above Images in view, changes how bright and colourful
+  every image in the imagery layer is drawn, PlanetScope's included. The controls and what
+  they do to a pixel are the web viewer's, so the same settings draw the same picture; its
+  heading says what is on (*Auto*, *Auto, adjusted*, *Adjusted* or *As delivered*).
+  - **Auto balance**, on until switched off, finds each image's darks and lights from a
+    small copy of the whole image, spreads them over the range and lifts the middle, with
+    one curve for all three colours so greys stay grey. The brightest roofs keep their
+    detail, and an image that arrives well balanced changes little. An image whose small
+    copy cannot be read is drawn without the balance and tried again every half minute, up
+    to five times. With Auto on, do not compare how bright a place is between two dates:
+    each image is balanced by its own pixels.
+  - **Brightness, Contrast, Saturation and Gamma** work on top of it. The first three run
+    from -100 to +100, and gamma from 0.33 to 3.00. The layer is drawn again when a slider
+    pauses, from what was already read. The mouse wheel scrolls the panel over them.
+  - **Reset** goes back to Auto balance alone. **Hold to see original** draws the images as
+    delivered for as long as it is held.
+  - The setting is yours, kept in your QGIS profile for every project
+    (`image_adjustments`), and is not shared with the web viewer's. It changes neither the
+    files nor an image opened as a layer of its own, which has QGIS's own styling. What
+    QGIS prints or exports from the map has it, like everything else on the map.
+- **Opacity**, above the list, fades the imagery layer so that the background shows
+  through. It is the layer's own opacity in QGIS: set in either place it changes in the
+  other, and it is saved with the project. It is set for the Visual and the NIR layer
+  alike, and shows the Visual one's if they differ. The images under other images do not
+  show through, as they do in the web viewer: the layer is one picture of them all.
 - **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
   none selected, the newest purchased images in view (up to six) -- as separate layers
   with their raw bands, for band combinations and stretches, the newest on top. Labels
@@ -566,7 +591,9 @@ and listed in one list; what differs for a PlanetScope image is under
 How it works. The plugin runs a small server on `127.0.0.1`. A separate image layer is a
 GDAL layer reading a Cloud-Optimized GeoTIFF from it over HTTP range requests; the
 combined layer is an XYZ tile layer whose tiles that server draws with GDAL from the same
-images, in memory, never on disk. GDAL reads the file
+images, in memory, never on disk. Up to 256 MB of what the tiles were drawn from is kept in
+memory too, so that an image adjustment is drawn without reading the images again; it goes
+when anything else about the layer changes, and at sign-out. GDAL reads the file
 header, then only the tiles of the pyramid level that matches the zoom, and only those in
 view. The plugin serves those ranges from an on-disk cache of 256 KB chunks under the QGIS
 profile (`cvi-label-client/imagery-cache`), and fetches missing chunks from storage with
@@ -988,6 +1015,7 @@ qgis_label_client/
 │   ├── imagerylist.py   the Images in view list: which images, what each row says
 │   ├── imageryproxy.py  the loopback HTTP server GDAL streams imagery from
 │   ├── imagerysource.py streamed layer sources, the two catalogues, records, order
+│   ├── imagetone.py     Auto balance and the image adjustments, as the web viewer does them
 │   ├── streaming.py     byte ranges from the cache and signed URLs
 │   ├── collections.py   /collections parsing
 │   ├── coverage.py      survey-coverage classification
@@ -1013,6 +1041,7 @@ qgis_label_client/
 ├── client.py        the backend calls (worker-thread safe)
 ├── layers.py        OAPIF layer creation and registry-driven configuration
 ├── imagery.py       raster source re-pointing
+├── imageryadjust.py the panel's Image adjustments section and opacity slider
 ├── imagerystream.py streamed imagery: proxy lifecycle, a stack per catalogue, layers
 ├── imagerycover.py  which images newer images cover, with GEOS
 ├── imagerymosaic.py one tile of the combined imagery layer, drawn with GDAL
@@ -1069,10 +1098,11 @@ the imagery stream tests use bytes in memory and drive the HTTP handler over a s
 Four test files need QGIS's own libraries and are skipped without them:
 `test_imagerycover_geos.py` (which images cover which, by GEOS),
 `test_imagerymosaic_gdal.py` (tiles drawn by GDAL from flat colours made in memory),
-`test_dockwidget_imagery_qt.py` (the Images in view list in a real Qt, with no window
-system, and the zoom QGIS draws a view's tiles from) and `test_imagery_layers_qgis.py`
-(the footprints layer's colours, and a version 0.6.0 project brought over). On macOS,
-with pytest installed into a directory of its own:
+`test_dockwidget_imagery_qt.py` (the Images in view list and the Image adjustments controls
+in a real Qt, with no window system, and the zoom QGIS draws a view's tiles from) and
+`test_imagery_layers_qgis.py` (the footprints layer's colours, a version 0.6.0 project
+brought over, and a slider followed to the map QGIS draws). On macOS, with pytest installed
+into a directory of its own:
 
 ```bash
 PYTHONPATH=<that directory> PROJ_DATA=/Applications/QGIS.app/Contents/Resources/qgis/proj \

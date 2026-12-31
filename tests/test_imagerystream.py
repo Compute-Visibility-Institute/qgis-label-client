@@ -12,9 +12,11 @@ from typing import ClassVar
 import pytest
 from cover_helpers import NEW, OLD, boxes_cover, capture, feature, tile_at
 from qgis.core import QgsFields
+from qgis_stubs import Signal
 
 from qgis_label_client import imagerystream
 from qgis_label_client.core import imagerysource as rules
+from qgis_label_client.core import imagetone
 from qgis_label_client.core.assets import SignedAsset
 from qgis_label_client.core.errors import BackendError
 from qgis_label_client.core.streaming import (
@@ -24,6 +26,7 @@ from qgis_label_client.core.streaming import (
     NotSignedInError,
     UpstreamFailedError,
 )
+from qgis_label_client.settings import PluginSettings
 
 REF = AssetRef("2c8aecc6-d81b-4280-9140-6e23d782a212", "visual")
 #: Where the PlanetScope images' catalogue is read from, unless a setting says otherwise.
@@ -216,6 +219,7 @@ def combined(monkeypatch):
         _message=lambda text, *args, **kwargs: messages.append(text),
         _fail=lambda text: messages.append(text),
         dock=None,
+        settings=PluginSettings(),
     )
     instance = imagerystream.ImageryStreaming(plugin)
     instance._cover_factory = lambda: boxes_cover
@@ -228,9 +232,22 @@ def combined(monkeypatch):
     clock = SimpleNamespace(now=1_000.0)
     instance._clock = lambda: clock.now
 
-    def render(sources, _bounds, *, cover=None, hidden=(), failed=None, drawn=None):
+    #: The tone each image was last drawn with, by capture id, and those whose whole was
+    #: read for Auto's balance. A test may empty ``small`` to have that fail.
+    tones: dict = {}
+    wholes: list[str] = []
+    small: list[bytes] = [bytes([40, 44, 40, 255])]
+
+    def whole(source):
+        wholes.append(rules.parse_source(source).capture_id)
+        return small[0] if small else None
+
+    def render(
+        sources, _bounds, *, cover=None, hidden=(), failed=None, drawn=None, tone, kept, keys
+    ):
         # What GDAL would open. As in the real one, the image hiding the others must
-        # itself be drawn, or the tile is drawn from every source.
+        # itself be drawn, or the tile is drawn from every source, and an image kept as
+        # read is not opened.
         ids = [rules.parse_source(source).capture_id for source in sources]
         skipped = set(hidden) if cover is not None and ids[cover] not in broken else set()
         drew = False
@@ -241,19 +258,26 @@ def combined(monkeypatch):
                 if failed is not None:
                     failed.append(index)
                 continue
-            read.append(capture_id)
+            if kept.get(keys[index]) is None:
+                read.append(capture_id)
+                kept.put(keys[index], b"PICTURE")
+            tones[capture_id] = tone(index)
             if drawn is not None:
                 drawn.append(index)
             drew = True
         return b"PNG" if drew else None
 
     monkeypatch.setattr(imagerystream.imagerymosaic, "render", render)
+    monkeypatch.setattr(imagerystream.imagerymosaic, "whole", whole)
     monkeypatch.setattr(imagerystream.imagerymosaic, "empty_tile", lambda: b"EMPTY")
     instance.stack._records = (COVERED, COVER)
     instance.stack._rebuild_index()
     return SimpleNamespace(
         streaming=instance,
         read=read,
+        tones=tones,
+        wholes=wholes,
+        small=small,
         broken=broken,
         clock=clock,
         messages=messages,
@@ -2661,3 +2685,160 @@ def test_a_new_layer_takes_the_place_of_the_one_it_replaces():
     # One that is not in the layer tree has no place to take.
     assert imagerystream._take_place(project, new, old) is False
     assert inserted == [(1, new)]
+
+
+# --- image adjustments and opacity -----------------------------------------------------------
+
+
+def test_an_adjustment_is_drawn_from_what_was_read(combined):
+    streaming, stack = combined.streaming, combined.streaming.stack
+    streaming._render_tile(_centre_tile(streaming))
+    assert combined.read == [COVER.capture_id] and combined.wholes == [COVER.capture_id]
+    auto = combined.tones[COVER.capture_id]
+    assert auto.curve != bytes(range(256))
+    generation = stack._generation
+    stack.set_adjustments(imagetone.Adjustments(brightness=0.2))
+    assert stack._generation == generation + 1
+    streaming._render_tile(_centre_tile(streaming))
+    assert combined.tones[COVER.capture_id].curve[40] > auto.curve[40]
+    # Neither the image nor its balance was read for it.
+    assert combined.read == [COVER.capture_id] and combined.wholes == [COVER.capture_id]
+    # Set to what it is, there is nothing to draw.
+    stack.set_adjustments(imagetone.Adjustments(brightness=0.2))
+    assert stack._generation == generation + 1
+    # Anything else that changes the layer has its images read again, but not judged again.
+    stack._bump_mosaic()
+    streaming._render_tile(_centre_tile(streaming))
+    assert combined.read == [COVER.capture_id] * 2 and combined.wholes == [COVER.capture_id]
+
+
+def test_a_slider_dragged_is_drawn_where_it_pauses(combined):
+    stack = combined.streaming.stack
+    started: list[bool] = []
+    stack._adjust_timer = SimpleNamespace(start=lambda: started.append(True), stop=lambda: None)
+    generation = stack._generation
+    for step in (1, 2, 3):
+        stack.set_adjustments(imagetone.Adjustments(contrast=step / 20))
+    assert len(started) == 3 and stack._generation == generation
+    stack._draw_adjusted()
+    assert stack._generation == generation + 1
+    assert stack._drawn_with == imagetone.Adjustments(contrast=0.15)
+
+
+def test_the_original_is_drawn_while_the_button_is_held(combined):
+    streaming, stack = combined.streaming, combined.streaming.stack
+    chosen = imagetone.Adjustments(gamma=0.5)
+    stack.set_adjustments(chosen)
+    stack.hold_original(True)
+    streaming._render_tile(_centre_tile(streaming))
+    assert combined.tones == {COVER.capture_id: None}
+    # As delivered needs no balance, so none is read.
+    assert combined.wholes == []
+    stack.hold_original(False)
+    assert stack._drawn_with == chosen
+    streaming._render_tile(_centre_tile(streaming))
+    assert combined.tones[COVER.capture_id] is not None
+    assert combined.read == [COVER.capture_id]
+    # What was held off is not what was set: the setting is as it was.
+    saved = PluginSettings().get("image_adjustments")
+    assert imagetone.read_adjustments(saved) == chosen
+
+
+def test_each_rendering_of_an_image_has_a_balance_of_its_own(combined):
+    streaming = combined.streaming
+    streaming._render_tile(_centre_tile(streaming))
+    streaming._render_tile(_centre_tile(streaming, "nir"))
+    assert combined.wholes == [COVER.capture_id] * 2
+
+
+def test_an_image_whose_balance_cannot_be_read_is_drawn_and_tried_again(combined, monkeypatch):
+    streaming, stack = combined.streaming, combined.streaming.stack
+    later: list = []
+    monkeypatch.setattr(
+        imagerystream, "QTimer", SimpleNamespace(singleShot=lambda ms, run: later.append((ms, run)))
+    )
+    streaming._relay = SimpleNamespace(
+        unbalanced=SimpleNamespace(emit=stack._on_unbalanced),
+        undrawn=SimpleNamespace(emit=lambda *_args: None),
+        drawn=SimpleNamespace(emit=lambda *_args: None),
+    )
+    picture = combined.small.pop()
+    assert streaming._render_tile(_centre_tile(streaming)) == b"PNG"
+    assert combined.tones == {COVER.capture_id: None}
+    ((delay, retry),) = later
+    assert delay == imagerystream._BALANCE_RETRY_MS
+    combined.small.append(picture)
+    generation = stack._generation
+    retry()
+    # Drawn again as a whole, from what was read, with the balance it now has.
+    assert stack._generation == generation + 1
+    streaming._render_tile(_centre_tile(streaming))
+    assert combined.tones[COVER.capture_id] is not None
+    assert combined.read == [COVER.capture_id]
+    # Nothing is left to try.
+    stack._retry_balances()
+    assert stack._generation == generation + 1
+
+
+def test_another_account_is_shown_nothing_kept_from_the_last(combined):
+    streaming = combined.streaming
+    streaming._render_tile(_centre_tile(streaming))
+    kept = streaming.stack._pictures
+    streaming.stack._forget_account()
+    assert streaming.stack._pictures is not kept
+    assert streaming.stack._balances._found == {}
+
+
+def test_the_opacity_slider_is_the_layers_own_opacity(combined, monkeypatch):
+    stack = combined.streaming.stack
+    shown: list = []
+    combined.plugin.dock = SimpleNamespace(set_imagery_opacity=shown.append)
+    layers = [_FadingLayer("nir", 0.4), _FadingLayer("visual", 0.9)]
+    monkeypatch.setattr(stack, "mosaic_layers", lambda project=None: layers)
+    dirty: list[bool] = []
+    combined.project.setDirty = dirty.append
+    combined.project.mapLayers = lambda: {layer.id(): layer for layer in layers}
+    stack._watch_opacity(layers)
+    assert shown == [0.9]
+    shown.clear()
+    # The slider sets both, and the panel hears of it once.
+    stack.set_opacity(0.5)
+    assert [layer.opacity() for layer in layers] == [0.5, 0.5]
+    assert shown == [0.5] and dirty == [True]
+    # QGIS's own controls move the slider.
+    layers[1].value = 0.37
+    layers[1].styleChanged.emit()
+    assert shown == [0.5, 0.37]
+    # Watched once however often it is asked, and not after the plugin has gone.
+    stack._watch_opacity(layers)
+    assert len(layers[1].styleChanged.slots) == 1
+    stack._unwatch_opacity()
+    assert layers[1].styleChanged.slots == []
+    shown.clear()
+    layers.clear()
+    stack.refresh_opacity()
+    assert shown == [None]
+
+
+class _FadingLayer:
+    """A combined layer that has an opacity and says when it changes, as QGIS's does."""
+
+    def __init__(self, asset: str, opacity: float) -> None:
+        self.asset, self.value = asset, opacity
+        self.styleChanged = Signal("styleChanged")
+
+    def id(self) -> str:
+        return self.asset
+
+    def customProperty(self, name, default=None):  # noqa: N802
+        return self.asset if name == rules.MOSAIC_PROPERTY else default
+
+    def opacity(self) -> float:
+        return self.value
+
+    def setOpacity(self, value: float) -> None:  # noqa: N802
+        self.value = value
+        self.styleChanged.emit()
+
+    def triggerRepaint(self) -> None:  # noqa: N802
+        return
