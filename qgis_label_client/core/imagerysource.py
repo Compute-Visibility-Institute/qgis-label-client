@@ -24,6 +24,15 @@ somebody turns it on. Only a pixel outline covers (:func:`is_pixel_outline`): a
 georeferenced box may have empty corners. Same rule and tolerance as the web viewer
 (labeling-platform#104); the geometry itself is GEOS's, in ``imagerycover``.
 
+TWO CATALOGUES, ONE LAYER
+
+The server keeps the purchased imagery and the PlanetScope images people requested in two
+catalogues (:data:`CATALOGUES`). The plugin reads both and draws them as one stack: a
+record says which catalogue listed it (:attr:`CaptureRecord.source`), and that is all
+that tells them apart. A PlanetScope image is off until somebody ticks it
+(:attr:`Catalogue.starts_off`), as in the web viewer: about 3 m to a pixel and newer than
+most of what was bought, it would otherwise lie over the sharper image people label on.
+
 The source names the capture and the asset -- never a bucket, an object path or a signed
 URL. Which object that means, and whether this person may read it, is decided by the API
 every session.
@@ -37,7 +46,7 @@ import threading
 import xml.etree.ElementTree as ElementTree
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from typing import Any
@@ -48,77 +57,53 @@ from .streaming import AssetRef
 #: The path segment that marks a streamed-imagery URL.
 ROUTE = "cvi-imagery"
 
-#: Layer custom property marking the combined imagery layer; its value is the rendering.
+#: Layer custom properties marking the combined imagery layer (the value is the
+#: rendering) and the footprints layer.
 MOSAIC_PROPERTY = "cvi/imagery_mosaic"
+FOOTPRINTS_PROPERTY = "cvi/imagery_footprints"
+
+#: What the combined layer and the footprints layer are called.
+MOSAIC_TITLE = "CVI imagery"
+FOOTPRINTS_NAME = "Imagery footprints"
+
+#: Project entries the choices about images are kept under: images left out, images
+#: turned on though the layer would leave them off, and the order dragged.
+HIDDEN_KEY = "imagery_hidden"
+SHOWN_KEY = "imagery_shown"
+ORDER_KEY = "imagery_order"
+
+#: The renderings the combined layer draws, as a layer's name and a row have them.
+SHORT_LABELS = {"visual": "Visual", "nir": "NIR"}
 
 
 @dataclass(frozen=True)
 class Catalogue:
-    """One of the server's imagery catalogues, and the combined layer drawn from it.
+    """One of the server's imagery catalogues.
 
     The server keeps the purchased imagery and the PlanetScope images people requested
-    apart: each has a catalogue of its own, and no search lists the two together. So
-    does the plugin. Each has its own combined layer, its own footprints layer, its own
-    list in the panel and its own choices in the project, and an image of one is never
-    over or under an image of the other: which of the two layers is on top is the layer
-    tree's to say.
+    apart: each has a catalogue of its own, and no search lists the two together. The
+    plugin reads both and shows them as one: one combined layer, one footprints layer
+    and one list in the panel, in one order, so an image of either may lie over an image
+    of the other.
     """
 
     key: str
     #: The plugin setting that holds the API path of this catalogue.
     path_setting: str
-    #: The renderings its combined layer draws.
-    assets: tuple[str, ...]
-    #: What its tile URLs have after the route (:func:`mosaic_url`).
-    tiles: str
-    #: Layer custom properties marking its combined layer (the value is the rendering)
-    #: and its footprints layer. Each catalogue has its own, so a version of the plugin
-    #: that knows only the purchased imagery takes no other layer for one of those.
-    mosaic_property: str
-    footprints_property: str
-    #: Project entries its choices are kept under: images left out, images turned on
-    #: though covered, and the order dragged.
-    hidden_key: str
-    shown_key: str
-    order_key: str
-    #: What its layers are called.
-    layer_title: str
-    footprints_name: str
+    #: What its images are called, in a row of the list and in a message.
+    label: str
     #: The outline colour of its footprints, as QGIS writes one.
     colour: str
-    #: What its images and its combined layer are called in a sentence.
-    noun: str
-    layer_words: str
-    #: Where the panel lists its images, for a message.
-    list_place: str
-    #: Whether the panel has Show selected images for it: what a message may point to.
-    selection_buttons: bool = True
+    #: Whether its images are off until somebody ticks them, whatever is over them.
+    starts_off: bool = False
 
-    def mosaic_name(self, asset: str) -> str:
-        """The name of its combined layer for one rendering."""
-        return f"{self.layer_title} · {SHORT_LABELS.get(asset, ASSET_LABELS.get(asset, asset))}"
-
-
-#: The renderings a combined layer draws, as a layer's name and a row have them.
-SHORT_LABELS = {"visual": "Visual", "nir": "NIR"}
 
 #: The purchased imagery: what the plugin has always streamed.
 PURCHASED = Catalogue(
     key="purchased",
     path_setting="imagery_catalog_path",
-    assets=("visual", "nir"),
-    tiles="mosaic",
-    mosaic_property=MOSAIC_PROPERTY,
-    footprints_property="cvi/imagery_footprints",
-    hidden_key="imagery_hidden",
-    shown_key="imagery_shown",
-    order_key="imagery_order",
-    layer_title="CVI imagery",
-    footprints_name="Imagery footprints",
+    label="Purchased",
     colour="255,140,0,255",
-    noun="imagery",
-    layer_words="imagery layer",
-    list_place="Under Images in view in the panel",
 )
 
 #: The PlanetScope images people requested in the web viewer: about 3 m to a pixel, one
@@ -126,28 +111,29 @@ PURCHASED = Catalogue(
 PLANETSCOPE = Catalogue(
     key="planetscope",
     path_setting="planetscope_catalog_path",
-    assets=("visual",),
-    tiles="mosaic-planetscope",
-    mosaic_property="cvi/planetscope_mosaic",
-    footprints_property="cvi/planetscope_footprints",
-    hidden_key="planetscope_hidden",
-    shown_key="planetscope_shown",
-    order_key="planetscope_order",
-    layer_title="CVI PlanetScope",
-    footprints_name="PlanetScope footprints",
+    label="PlanetScope",
     colour="0,160,200,255",
-    noun="PlanetScope",
-    layer_words="PlanetScope layer",
-    list_place="Under Images in view in the panel's PlanetScope section",
-    selection_buttons=False,
+    starts_off=True,
 )
 
-#: Every catalogue, in the order their combined layers are stacked when first added:
-#: a later one over an earlier one.
+#: Every catalogue, in the order they are read. An image two of them list is the
+#: earlier one's.
 CATALOGUES = (PURCHASED, PLANETSCOPE)
+_CATALOGUE = {catalogue.key: catalogue for catalogue in CATALOGUES}
 
-#: The custom properties that mark a combined layer, of any catalogue.
-MOSAIC_PROPERTIES = tuple(catalogue.mosaic_property for catalogue in CATALOGUES)
+#: What version 0.6.0 marked the PlanetScope images' own combined layer and footprints
+#: layer with, and the project entries it kept their choices under. A project saved
+#: with them loses both when it opens: the entries by
+#: ``imagerystream.ImageryStack._load_choices``, the layers by
+#: ``imagerystream.ImageryStreaming._drop_legacy_layers``.
+LEGACY_LAYER_PROPERTIES = ("cvi/planetscope_mosaic", "cvi/planetscope_footprints")
+LEGACY_CHOICE_KEYS = ("planetscope_hidden", "planetscope_shown", "planetscope_order")
+
+
+def mosaic_name(asset: str) -> str:
+    """The name of the combined layer for one rendering."""
+    return f"{MOSAIC_TITLE} · {SHORT_LABELS.get(asset, ASSET_LABELS.get(asset, asset))}"
+
 
 #: What :func:`portable` writes in place of the live port and token.
 PORTABLE_PORT = 0
@@ -321,10 +307,22 @@ class CaptureRecord:
     #: How far the footprint's edges, stored straight in degrees, may lie from the image's
     #: own edges, in metres (:func:`outline_drift_m`).
     drift: float = 0.0
+    #: Which catalogue listed it (:attr:`Catalogue.key`).
+    source: str = PURCHASED.key
 
     @property
     def date(self) -> str:
         return self.acquired[:10]
+
+    @property
+    def catalogue(self) -> Catalogue:
+        """The catalogue that listed it; the purchased imagery's for a source unknown."""
+        return _CATALOGUE.get(self.source, PURCHASED)
+
+    @property
+    def starts_off(self) -> bool:
+        """Whether it is off until somebody ticks it (:attr:`Catalogue.starts_off`)."""
+        return self.catalogue.starts_off
 
     @property
     def polygons(self) -> tuple[tuple[tuple[tuple[float, float], ...], ...], ...]:
@@ -395,10 +393,13 @@ def _number(value: Any) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
-def parse_catalog(document: Any) -> tuple[list[CaptureRecord], int | None, int | None]:
+def parse_catalog(
+    document: Any, source: str = PURCHASED.key
+) -> tuple[list[CaptureRecord], int | None, int | None]:
     """Parse one page of an imagery catalogue: ``(records, next_offset, total)``.
 
-    ``/v1/imagery/catalog`` and ``/v1/imagery/planetscope/catalog`` answer alike.
+    ``/v1/imagery/catalog`` and ``/v1/imagery/planetscope/catalog`` answer alike, so
+    which one the page is of is the caller's to say: ``source`` (:attr:`Catalogue.key`).
     """
     if not isinstance(document, Mapping):
         return [], None, None
@@ -440,6 +441,7 @@ def parse_catalog(document: Any) -> tuple[list[CaptureRecord], int | None, int |
                     and bool(extent.get("shape"))
                 ),
                 drift=outline_drift_m(extent.get("shape", ())),
+                source=source,
                 **extent,
             )
         )
@@ -621,31 +623,26 @@ TILE_SIZE = 256
 _WORLD = 20037508.342789244
 
 _TILE_PATH = re.compile(
-    rf"^/(?P<token>{_TOKEN})/{ROUTE}/(?P<tiles>mosaic(?:-[a-z]{{1,32}})?)/(?P<asset>{_ASSET})"
+    rf"^/(?P<token>{_TOKEN})/{ROUTE}/mosaic/(?P<asset>{_ASSET})"
     r"/g(?P<generation>\d{1,9})/(?P<z>\d{1,2})/(?P<x>\d{1,8})/(?P<y>\d{1,8})\.png$"
 )
-_TILES = {catalogue.tiles: catalogue.key for catalogue in CATALOGUES}
 
 
 @dataclass(frozen=True)
 class TileRef:
-    """One XYZ tile of a combined layer, for one rendering."""
+    """One XYZ tile of the combined layer, for one rendering."""
 
     asset: str
     generation: int
     z: int
     x: int
     y: int
-    #: Which catalogue's combined layer it is a tile of (:attr:`Catalogue.key`).
-    catalogue: str = PURCHASED.key
 
 
-def mosaic_url(
-    port: int, token: str, asset: str, generation: int, catalogue: Catalogue = PURCHASED
-) -> str:
-    """The XYZ URL template of ``catalogue``'s combined layer for ``asset``."""
+def mosaic_url(port: int, token: str, asset: str, generation: int) -> str:
+    """The XYZ URL template of the combined layer for ``asset``."""
     return (
-        f"http://{_HOST}:{int(port)}/{token}/{ROUTE}/{catalogue.tiles}/{asset}"
+        f"http://{_HOST}:{int(port)}/{token}/{ROUTE}/mosaic/{asset}"
         f"/g{int(generation)}"
         "/{z}/{x}/{y}.png"
     )
@@ -657,10 +654,9 @@ def parse_tile_path(path: str) -> tuple[str, TileRef] | None:
     if match is None:
         return None
     z, x, y = int(match.group("z")), int(match.group("x")), int(match.group("y"))
-    catalogue = _TILES.get(match.group("tiles"))
-    if catalogue is None or z > 24 or x >= 2**z or y >= 2**z:
+    if z > 24 or x >= 2**z or y >= 2**z:
         return None
-    tile = TileRef(match.group("asset"), int(match.group("generation")), z, x, y, catalogue)
+    tile = TileRef(match.group("asset"), int(match.group("generation")), z, x, y)
     return match.group("token"), tile
 
 
@@ -1135,6 +1131,13 @@ class StackState:
     shown: bool
     #: Wholly under the pixel outlines of shown images over it: off unless somebody chose.
     covered: bool
+    #: Off until somebody ticks it, whatever is over it (:attr:`Catalogue.starts_off`).
+    starts_off: bool = False
+
+    @property
+    def by_itself(self) -> bool:
+        """Whether the layer draws it when nobody has chosen."""
+        return not (self.covered or self.starts_off)
 
 
 #: ``covered(image, covers)``: whether the pixel outlines of ``covers`` hide all of
@@ -1215,9 +1218,10 @@ def resolve_stack(
     """Which images the combined layer draws, by capture id.
 
     An image is drawn when somebody chose so (``choices``: ``True`` on, ``False`` off);
-    otherwise unless the shown images over it cover it. Resolved from the top down, as in
-    the web viewer, so an image's default depends only on the images above it: turning off
-    the image that covered another brings that one back.
+    otherwise unless the shown images over it cover it, or it is of a catalogue whose
+    images start off (:attr:`CaptureRecord.starts_off`). Resolved from the top down, as
+    in the web viewer, so an image's default depends only on itself and the images above
+    it: turning off the image that covered another brings that one back.
 
     Only an image that can be drawn covers: shown, with a pixel outline, not ``unusable``
     (refused by the API), and holding every rendering of the combined layer the covered
@@ -1225,7 +1229,7 @@ def resolve_stack(
 
     "Over" is the order drawn: ``ranks`` (:func:`stack_ranks`) when somebody dragged
     images into an order of their own, else newest on top. ``assets`` are the renderings
-    the combined layer draws (:attr:`Catalogue.assets`).
+    the combined layer draws.
     """
     states: dict[str, StackState] = {}
     over = _Grid()
@@ -1242,8 +1246,9 @@ def resolve_stack(
                 if above.capture_id != record.capture_id and needs <= set(above.assets)
             ]
             is_covered = bool(reaching) and covered(record, reaching)
-        shown = choices.get(record.capture_id, not is_covered)
-        states[record.capture_id] = StackState(shown=shown, covered=is_covered)
+        state = StackState(shown=True, covered=is_covered, starts_off=record.starts_off)
+        shown = choices.get(record.capture_id, state.by_itself)
+        states[record.capture_id] = replace(state, shown=shown)
         if (
             shown
             and record.outline
@@ -1445,10 +1450,9 @@ class TileUndrawn:
         asset: str,
         generation: int,
         zoom: int | None = None,
-        catalogue: str = PURCHASED.key,
     ) -> frozenset[str] | None:
         """The images the tile over a point could not draw, or ``None`` when no tile there
-        is known. ``catalogue`` is the one whose combined layer the tile is of.
+        is known.
 
         Tiles of several zooms may hold the point. The one on the map is the one at the
         zoom the view is drawn from (``zoom``, :func:`zoom_drawn`), whenever it was asked
@@ -1461,7 +1465,7 @@ class TileUndrawn:
         with self._lock:
             for z in range(MOSAIC_MIN_ZOOM, MOSAIC_MAX_ZOOM + 1):
                 x, y = tile_at(lon, lat, z)
-                found = self._tiles.get(TileRef(asset, generation, z, x, y, catalogue))
+                found = self._tiles.get(TileRef(asset, generation, z, x, y))
                 if found is None:
                     continue
                 away = abs(z - zoom) if zoom is not None else 0

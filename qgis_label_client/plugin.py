@@ -390,28 +390,19 @@ class LabelClientPlugin:
         self.dock.coverageRequested.connect(self.check_coverage)
         self.dock.publishRequested.connect(self.publish_local_layers)
         self.dock.trackChanged.connect(self.set_track)
-        purchased = self.imagery.purchased
-        self.dock.imageryFootprintsRequested.connect(lambda: purchased.show_footprints())
+        # One stack for every image: the purchased imagery and the PlanetScope images.
+        stack = self.imagery.stack
+        self.dock.imageryFootprintsRequested.connect(lambda: stack.show_footprints())
         self.dock.imageryStreamRequested.connect(self.imagery.stream_requested)
         self.dock.imageryCacheClearRequested.connect(self.imagery.clear_cache)
-        self.dock.imageryHideSelectedRequested.connect(purchased.hide_selected)
-        self.dock.imageryShowSelectedRequested.connect(purchased.show_selected)
-        self.dock.imageryShowAllRequested.connect(purchased.show_all)
-        self.dock.imageryResetChoicesRequested.connect(purchased.reset_choices)
-        self.dock.imageryImageToggled.connect(purchased.set_image_shown)
-        self.dock.imageryOrderChanged.connect(purchased.set_order)
-        self.dock.imageryRowsSelected.connect(purchased.select_footprints)
-        self.dock.imageryZoomRequested.connect(purchased.zoom_to_image)
-        # The PlanetScope images people requested: a layer and a list of their own.
-        planetscope = self.imagery.planetscope
-        self.dock.planetscopeFootprintsRequested.connect(lambda: planetscope.show_footprints())
-        self.dock.planetscopeLayerRequested.connect(lambda: planetscope.add_layer())
-        self.dock.planetscopeResetChoicesRequested.connect(planetscope.reset_choices)
-        listed = self.dock.planetscope_view
-        listed.imageToggled.connect(planetscope.set_image_shown)
-        listed.orderChanged.connect(planetscope.set_order)
-        listed.rowsSelected.connect(planetscope.select_footprints)
-        listed.zoomRequested.connect(planetscope.zoom_to_image)
+        self.dock.imageryHideSelectedRequested.connect(stack.hide_selected)
+        self.dock.imageryShowSelectedRequested.connect(stack.show_selected)
+        self.dock.imageryShowAllRequested.connect(stack.show_all)
+        self.dock.imageryResetChoicesRequested.connect(stack.reset_choices)
+        self.dock.imageryImageToggled.connect(stack.set_image_shown)
+        self.dock.imageryOrderChanged.connect(stack.set_order)
+        self.dock.imageryRowsSelected.connect(stack.select_footprints)
+        self.dock.imageryZoomRequested.connect(stack.zoom_to_image)
 
     def _restore_settings(self) -> None:
         if self.dock is None:

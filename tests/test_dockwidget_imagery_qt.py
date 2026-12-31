@@ -90,60 +90,25 @@ def listed(dock):
         signal.disconnect(handler)
 
 
-def test_the_planetscope_section_has_a_list_and_buttons_of_its_own(listed):
-    """A second list in one panel: what is done in it is its own to report, and the
-    purchased imagery's list neither hears of it nor changes."""
-    dock, _rows_list, events = listed
-    view, rows = dock.planetscope_view, dock.planetscope_list
-    assert rows is not dock.imagery_list and view is dock.images_in_view("planetscope")
-    assert rows.accessibleName() == "PlanetScope images in view"
-    assert dock.imagery_list.accessibleName() == "Images in view"
-    planet: list = []
-    handlers = (
-        (view.imageToggled, lambda cid, on: planet.append(("toggled", cid, on))),
-        (view.orderChanged, lambda order: planet.append(("order", order))),
-        (view.rowsSelected, lambda ids, _rows: planet.append(("selected", ids))),
-        (view.zoomRequested, lambda cid: planet.append(("zoom", cid))),
-        (dock.planetscopeFootprintsRequested, lambda *_: planet.append(("footprints",))),
-        (dock.planetscopeLayerRequested, lambda *_: planet.append(("layer",))),
-        (dock.planetscopeResetChoicesRequested, lambda *_: planet.append(("reset",))),
+def test_planetscope_rows_are_rows_of_the_one_list(listed):
+    """One list in the panel for every image: a PlanetScope row starts unticked, and a
+    tick on it is reported like any other row's."""
+    dock, rows, events = listed
+    assert not [name for name in vars(dock) if "planetscope" in name.lower()]
+    assert rows.accessibleName() == "Images in view"
+    dock.set_imagery_rows(
+        [*_rows(), _row("square", ticked=False, state="starts-off")],
+        "5 image(s) in view, top first.",
     )
-    for signal, handler in handlers:
-        signal.connect(handler)
-    try:
-        dock.set_imagery_rows(
-            [_row("square"), _row("older", ticked=False, state="covered")],
-            "2 image(s) in view, top first.",
-            catalogue="planetscope",
-        )
-        assert dock.imagery_row_ids("planetscope") == ["square", "older"]
-        assert dock.imagery_row_ids() == ["top", "middle", "bottom", "analysis"]
-        assert view.label.text() == "2 image(s) in view, top first."
-        rows.item(1).setCheckState(Qt.CheckState.Checked)
-        _turn()
-        assert planet == [("toggled", "older", True)]
-        rows.item(0).setSelected(True)
-        assert planet[-1] == ("selected", ["square"])
-        dock.select_imagery_rows(["older"], catalogue="planetscope")
-        assert dock.selected_imagery_rows("planetscope") == ["older"]
-        assert dock.selected_imagery_rows() == []
-        planet.clear()
-        for button in (
-            dock.planetscope_footprints_button,
-            dock.planetscope_layer_button,
-            dock.planetscope_reset_button,
-        ):
-            enabled = button.isEnabled()
-            button.setEnabled(True)
-            button.click()
-            button.setEnabled(enabled)
-        assert planet == [("footprints",), ("layer",), ("reset",)]
-        # Nothing of it reached the purchased imagery's list.
-        assert events == []
-    finally:
-        for signal, handler in handlers:
-            signal.disconnect(handler)
-        dock.set_imagery_rows([], "", catalogue="planetscope")
+    assert dock.imagery_row_ids() == ["top", "middle", "bottom", "analysis", "square"]
+    assert dock.imagery_view.label.text() == "5 image(s) in view, top first."
+    square = rows.item(4)
+    assert square.checkState() == Qt.CheckState.Unchecked
+    square.setCheckState(Qt.CheckState.Checked)
+    _turn()
+    assert events == [("toggled", "square", True)]
+    dock.select_imagery_rows(["square"])
+    assert dock.selected_imagery_rows() == ["square"]
 
 
 def test_only_drawable_rows_have_a_tick_box_and_drawing_them_reports_nothing(listed):

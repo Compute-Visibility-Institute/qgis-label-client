@@ -435,16 +435,21 @@ happens.
 
 ### Imagery
 
-The **Imagery** section of the panel streams the purchased imagery stored on the server
-into QGIS as ordinary raster layers, without downloading whole files.
+The **Imagery** section of the panel streams the imagery stored on the server into QGIS
+as ordinary raster layers, without downloading whole files: the purchased imagery, and
+the PlanetScope images people requested in the web viewer. Both are drawn in one layer
+and listed in one list; what differs for a PlanetScope image is under
+[PlanetScope images](#planetscope-images) below.
 
 - **Show imagery footprints** adds an *Imagery footprints* layer to a *CVI imagery*
   group: the outline of every capture in the catalog, with a marker at each centre when
-  zoomed out past 1:250,000 so small scenes stay findable from afar. Hover for the title,
-  date, supplier and available renderings. The layer is refreshed from the server when a
-  project containing it is opened.
+  zoomed out past 1:250,000 so small scenes stay findable from afar. Purchased images
+  are outlined in orange and PlanetScope images in blue; an image that is not drawn is
+  grey, whichever it is. Hover for the title, date, supplier and available renderings.
+  The layer is refreshed from the server when a project containing it is opened.
 - **Add imagery layer** with *Visual (RGB)* or *NIR false colour* adds one layer,
-  *CVI imagery · Visual* (or *· NIR*), that draws every image you can access. It is
+  *CVI imagery · Visual* (or *· NIR*), that draws every image you can access: every
+  purchased image, and each PlanetScope image once it is ticked. It is
   fetched tile by tile for the view, from about 1:550,000 inwards (as in the web
   viewer). Newer images draw on top, whatever their resolution; between images taken at
   the same instant the finer one is on top, then the capture id decides. A label drawn
@@ -508,19 +513,27 @@ into QGIS as ordinary raster layers, without downloading whole files.
 - **Hide selected images** leaves the selected footprints' images out of that layer (their
   outlines turn grey). **Show selected images** draws them, even one under newer images,
   which is then downloaded as you view it, as before. **Show all images** draws every
-  image, those under newer images too, and says how many of those it turned on. These
+  image, those under newer images and the PlanetScope images too, and says how many it
+  brought back and how many of those kinds are now on. These
   choices are saved in the project and kept when the catalog is read again; a new project
   starts from the defaults. A choice is remembered only where it differs from what the
   layer does by itself -- an image left out that would be drawn, or one drawn that newer
-  images cover -- so turning an image off and on again leaves it as it was.
+  images cover or that starts off -- so turning an image off and on again leaves it as
+  it was.
 - **Images in view** lists the catalog images whose footprints meet the map view, in the
   order the imagery layer draws them, top first. The view is what the map shows: on a
   rotated map, not the corners its bounding box adds. It follows the map once the view
-  stops moving, and holds at most the top 200; zoom in to list the rest. Each row shows
-  the capture date, supplier, ground resolution and title, and says when an image is
+  stops moving, and holds at most 200: the top 200, or, where some of those are off, the
+  images that are drawn first and then the topmost of the rest. Zoom in to list the
+  others. Each row shows
+  the capture date, supplier, ground resolution and title -- *PlanetScope* in place of
+  the supplier for a PlanetScope image -- and says when an image is
   not drawn: *Covered by newer images* (or *by images above*, in an order you dragged),
-  *Turned off*, *On though covered* (downloaded as you view it), *Could not be read;
-  trying again* (the images under it are drawn meanwhile), *Refused by the server*, or
+  *Turned off*, *Off until ticked* (a PlanetScope image nobody ticked), *On though
+  covered* (downloaded as you view it), *Could not be read;
+  trying again* (the images under it are drawn meanwhile), *Refused by the server*,
+  *Only in the Visual layer* (ticked, but the project has only the NIR layer and the
+  image has no NIR rendering), or
   *No Visual or NIR image* (no tick box: the layer cannot draw it). Rows not drawn are
   grey.
   - **Tick or untick** a row to draw the image or leave it out: the same choice as Show
@@ -539,12 +552,15 @@ into QGIS as ordinary raster layers, without downloading whole files.
     selected. A row you press to drag is selected like any other. **Double-click** a
     row, off its tick box, to zoom to its image.
 - **Reset to defaults** forgets every image turned on or off and the order dragged: newest
-  images on top again, and those wholly under newer ones off and not downloaded. It is
-  the way back after Show all images, too.
+  images on top again, and those wholly under newer ones, and the PlanetScope images, off
+  and not downloaded. It is the way back after Show all images, too.
 - **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
-  none selected, the newest images in view (up to six) -- as separate layers with their raw
-  bands, for band combinations and stretches, the newest on top. Labels drawn over one
-  default their valid-from date to its acquisition time.
+  none selected, the newest purchased images in view (up to six) -- as separate layers
+  with their raw bands, for band combinations and stretches, the newest on top. Labels
+  drawn over one default their valid-from date to its acquisition time. A PlanetScope
+  image has no analysis image: selected, it opens as its Visual image, and the message
+  bar says so. With none selected and no purchased image in view, the message says how
+  many PlanetScope images are in view.
 - **Clear imagery cache** empties the cache described below.
 
 How it works. The plugin runs a small server on `127.0.0.1`. A separate image layer is a
@@ -589,51 +605,66 @@ projects store a portable source without the port or token. Stream imagery adds 
 
 ### PlanetScope images
 
-The **PlanetScope · 3 m** section of the panel shows the PlanetScope images people
-requested in the web viewer (labeling-platform, `docs/planet-requests.md`): about 3 m to
-a pixel, one small square each. They are kept apart from the purchased imagery, as on
-the server and in the web viewer: their own catalogue, their own layer, their own list.
-The plugin draws them the same way and by the same rules as the purchased imagery
-above. Images are requested in the web viewer, not here.
+The PlanetScope images people requested in the web viewer (labeling-platform,
+`docs/planet-requests.md`) are about 3 m to a pixel, one small square each. The server
+keeps them in a catalogue of their own. The plugin reads it beside the purchased
+imagery's and shows the two as one: the same *CVI imagery* layer, the same *Imagery
+footprints* layer, the same **Images in view** list, the same buttons. Images are
+requested in the web viewer, not here.
 
-- **Show PlanetScope footprints** adds a *PlanetScope footprints* layer to the *CVI
-  imagery* group, outlined in blue where the purchased imagery's are orange. Click it
-  again after a new request is delivered: the catalogue is read when the button is
-  clicked and when a project holding one of these layers is opened.
-- **Add PlanetScope layer** adds one layer, *CVI PlanetScope · Visual*, that draws every
-  PlanetScope image you can access, tile by tile for the view, from the same zoom
-  inwards. It is added **over** the purchased imagery's layer, whichever was added
-  first: a 3 m image under a sharper one would never show. After that the Layers panel
-  decides: untick the layer, or drag it down, to see the purchased imagery. An image of
-  one layer never covers or hides an image of the other. There is one rendering:
-  PlanetScope images have no NIR or analysis image here.
-- **Newer images draw on top, and an image wholly under newer ones starts off**, by the
-  rules above. An image the platform imported with a pixel outline (from
-  labeling-platform#106 on) can cover; one known only by its box never does. Either
-  way, where a square was requested more than once the newest date is the one you see:
-  untick it to see the one before.
-- **Images in view** lists the PlanetScope images in the map view, top first, with the
-  same rows, ticks, dragging, selecting and double-click as the list above. Tick images
-  on and off to step through the dates of a place. **Reset to defaults** forgets those
-  choices. There are no Hide or Show selected buttons: a tick does the same.
-- A label drawn over the PlanetScope layer defaults its valid-from date to the
-  PlanetScope image drawn at the middle of the view, as over the purchased imagery's
-  layer. With both layers on, the date is that of the higher one in the Layers panel
-  that draws an image there.
+- **A PlanetScope image starts off.** It is not drawn, and nothing of it is downloaded,
+  until you tick its row under **Images in view** (or select its footprint and use
+  **Show selected images**). Its row says *Off until ticked*. This is the web viewer's
+  rule: these images are coarser than the purchased imagery and mostly newer, so drawn
+  by default they would lie over the sharper image people label on wherever a square
+  was requested.
+- **Ticked, it is an image like any other.** It takes its place by date, newest on top,
+  and can be dragged elsewhere. One known only by its box never covers another image,
+  though it draws over it; one the platform imported with a pixel outline (from
+  labeling-platform#106 on) can. Either kind can be covered: a PlanetScope image ticked
+  under a purchased image's outline is *On though covered*, and shows once it is dragged
+  above that image or that image is unticked. Tick images on and off to step through
+  the dates of a place.
+- **Its footprint is blue** while it is drawn and grey while it is not; hovering says
+  it is a PlanetScope image. Click **Show imagery footprints** again after a new request
+  is delivered: both catalogues are read when the button is clicked and when a project
+  holding the footprints or the imagery layer is opened.
+- **It has a visual image only.** The *CVI imagery · NIR* layer does not draw it, and
+  does not date a label by it. For that reason it does not cover an image that has a NIR
+  rendering: that one stays on under it. In a project with the NIR layer alone, a
+  ticked PlanetScope row says *Only in the Visual layer*, and the message on adding the
+  NIR layer does not ask for ticks.
+- **A label drawn over the imagery layer** defaults its valid-from date to the image
+  drawn on top at the middle of the view, of either kind: a ticked PlanetScope image
+  newer than the purchased one gives its own date.
 
-Each layer keeps its own choices in the project (`planetscope_hidden`,
-`planetscope_shown`, `planetscope_order`), and a change to one layer does not draw the
-other again. The two share the cache, the sign-in and the access rules above. The
-catalogue is read from `planetscope_catalog_path` in the plugin settings
-(`v1/imagery/planetscope/catalog`), which answers in the same form as the purchased
-imagery's. The API lists these images to an account with `labels:read` or
-`imagery:read`, and serves their pixels only with `imagery:read`: an account with the
-first alone sees the footprints and the list, and the layer stays empty, the images
-it asked for marked *Refused by the server*. One warning says so, however many images
-were refused.
+Choices about PlanetScope images are kept in the project with the others
+(`imagery_hidden`, `imagery_shown`, `imagery_order`). The catalogue is read from
+`planetscope_catalog_path` in the plugin settings (`v1/imagery/planetscope/catalog`),
+which answers in the same form as the purchased imagery's. It is read after the
+purchased imagery's, which is shown without waiting for it. If it cannot be read -- a
+server from before it had these images, say -- the purchased imagery is shown all the
+same, the PlanetScope images stand as last read in this session, and a warning says so:
+once an hour while it stays unread, and again after a read that worked, a new sign-in
+or another account.
+The API lists these images to an account with `labels:read` or `imagery:read`, and
+serves their pixels only with `imagery:read`: an account with the first alone sees their
+footprints and rows, and one it ticks is marked *Refused by the server*. One warning
+says so, however many images were refused.
 
-A project holding these layers, opened with a version of the plugin from before they
-existed, shows both of them empty; nothing is mistaken for the purchased imagery.
+**Projects saved with version 0.6.0.** That version drew the PlanetScope images in a
+layer of their own, *CVI PlanetScope · Visual*, with a *PlanetScope footprints* layer and
+a second list. Nothing draws those layers any more: when such a project opens they are
+removed, and a message that stays until closed names them. Nothing ticked, unticked or
+dragged in the old list is kept: every PlanetScope image follows the rule above and
+starts off. The old list kept a tick only for an image drawn under a newer one, and
+nothing for the newer one it drew on top, so its ticks alone would show the opposite of
+what was saved.
+
+A project saved by any earlier version also gets a new *Imagery footprints* layer when
+its catalog is read, because the old one cannot tell the two kinds of image apart. The
+new layer takes the old one's place in the layer tree, ticked or unticked as it was; a
+style given to the old layer is not kept.
 
 ---
 
@@ -1035,18 +1066,19 @@ so the same tests exercise the real API.
 There are **no imagery fixtures and there never will be**, and no test touches the network:
 the imagery stream tests use bytes in memory and drive the HTTP handler over a socket pair.
 
-Three test files need QGIS's own libraries and are skipped without them:
+Four test files need QGIS's own libraries and are skipped without them:
 `test_imagerycover_geos.py` (which images cover which, by GEOS),
-`test_imagerymosaic_gdal.py` (tiles drawn by GDAL from flat colours made in memory) and
+`test_imagerymosaic_gdal.py` (tiles drawn by GDAL from flat colours made in memory),
 `test_dockwidget_imagery_qt.py` (the Images in view list in a real Qt, with no window
-system, and the zoom QGIS draws a view's tiles from). On macOS, with pytest installed
-into a directory of its own:
+system, and the zoom QGIS draws a view's tiles from) and `test_imagery_layers_qgis.py`
+(the footprints layer's colours, and a version 0.6.0 project brought over). On macOS,
+with pytest installed into a directory of its own:
 
 ```bash
 PYTHONPATH=<that directory> PROJ_DATA=/Applications/QGIS.app/Contents/Resources/qgis/proj \
     /Applications/QGIS.app/Contents/MacOS/python -m pytest \
     tests/test_imagerycover_geos.py tests/test_imagerymosaic_gdal.py \
-    tests/test_dockwidget_imagery_qt.py
+    tests/test_dockwidget_imagery_qt.py tests/test_imagery_layers_qgis.py
 ```
 
 `PROJ_DATA` says where QGIS keeps `proj.db`. QGIS sets that up for itself when it starts;

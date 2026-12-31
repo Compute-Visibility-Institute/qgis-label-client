@@ -57,10 +57,12 @@ def feature(
     }
 
 
-def capture(number: int, when: str, box=None, **kwargs) -> rules.CaptureRecord:
-    """:func:`feature`, as the plugin reads it."""
+def capture(
+    number: int, when: str, box=None, *, source: str = rules.PURCHASED.key, **kwargs
+) -> rules.CaptureRecord:
+    """:func:`feature`, as the plugin reads it from the catalogue ``source``."""
     (record,), _next, _total = rules.parse_catalog(
-        {"features": [feature(number, when, box, **kwargs)]}
+        {"features": [feature(number, when, box, **kwargs)]}, source
     )
     return record
 

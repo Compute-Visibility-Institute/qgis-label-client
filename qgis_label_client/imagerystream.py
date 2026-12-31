@@ -10,10 +10,10 @@ THE MOVING PARTS
 * :class:`ImageryStreaming` (here) -- starts those lazily, tells them who is signed in,
   rewrites streamed sources in project files, builds the streamed layers, and empties
   everything on sign-out.
-* :class:`ImageryStack` (here) -- one catalogue's combined layer, footprints layer and
-  Images in view list. There are two, sharing all of the above: the purchased imagery,
-  and the PlanetScope images people requested in the web viewer, which the server keeps
-  in a catalogue of their own.
+* :class:`ImageryStack` (here) -- the combined layer, the footprints layer and the
+  Images in view list. One stack for every image: the purchased imagery and the
+  PlanetScope images people requested in the web viewer, which the server keeps in a
+  catalogue of their own and the plugin reads beside the other.
 
 WHAT IS DOWNLOADED
 
@@ -139,9 +139,7 @@ FOOTPRINT_MAX_PAGES = 50
 #: Where the chunk cache lives, under the QGIS profile.
 CACHE_DIRECTORY = ("cvi-label-client", "imagery-cache")
 
-#: The group every imagery layer goes into, whichever catalogue it draws. What marks a
-#: footprints layer or a combined layer is its catalogue's own
-#: (:class:`~.core.imagerysource.Catalogue`).
+#: The group every imagery layer goes into.
 GROUP_PROPERTY = "cvi/imagery_group"
 GROUP_NAME = "CVI imagery"
 
@@ -160,12 +158,13 @@ _FOOTPRINT_FIELDS = (
     ("assets", "string"),
     # 1 while the image is drawn in the combined layer, 0 once left out of it.
     ("shown", "integer"),
+    # Which catalogue lists it (core.imagerysource.Catalogue.key): its outline's colour.
+    ("source", "string"),
 )
 
 #: Where choices about images are remembered: in the project, beside its layers. Images
 #: somebody left out, images somebody turned on although newer images cover them, and the
 #: order somebody dragged images into (top first; see core.imagerysource.stack_order).
-#: Under each catalogue's own entries (:class:`~.core.imagerysource.Catalogue`).
 _PROJECT_SCOPE = "cvi-label-client"
 
 #: How long the view must stay still before "Images in view" is listed again, so a pan
@@ -192,6 +191,14 @@ _RECONNECT_DELAY_MS = 30_000
 #: What the warning that streamed imagery was refused is remembered under: one for the
 #: sign-in, not one for each image it was refused.
 _REFUSAL = (403, "")
+
+
+def _unread(key: str) -> tuple[int, str]:
+    """What the warning that a catalogue could not be listed is remembered under, by the
+    catalogue's key. Said once an hour while it stays unread without anybody asking,
+    and anew once it has been read, and to the next sign-in."""
+    return (0, f"catalog:{key}")
+
 
 #: Wait before the combined layer tries again an image it could not draw, and the longest
 #: that wait grows to: doubled each time the image is tried again and fails again, so an
@@ -555,19 +562,29 @@ def _usable(layer) -> bool:
     return provider is not None and provider.isValid()
 
 
-def _mosaic_asset(layer, catalogue: rules.Catalogue = rules.PURCHASED) -> str:
-    """The rendering a combined layer of ``catalogue`` draws; empty for any other layer."""
+def _mosaic_asset(layer) -> str:
+    """The rendering a combined layer draws; empty for any other layer."""
     getter = getattr(layer, "customProperty", None)
-    value = getter(catalogue.mosaic_property, "") if getter is not None else ""
+    value = getter(rules.MOSAIC_PROPERTY, "") if getter is not None else ""
     return value if isinstance(value, str) else ""
 
 
-def mosaic_layers(
-    project: QgsProject | None = None, catalogue: rules.Catalogue = rules.PURCHASED
-) -> list[QgsRasterLayer]:
-    """The combined layers of one catalogue in the project, one per rendering."""
+def mosaic_layers(project: QgsProject | None = None) -> list[QgsRasterLayer]:
+    """The combined layers in the project, one per rendering."""
     project = QgsProject.instance() if project is None else project
-    return [layer for layer in project.mapLayers().values() if _mosaic_asset(layer, catalogue)]
+    return [layer for layer in project.mapLayers().values() if _mosaic_asset(layer)]
+
+
+def legacy_layers(project: QgsProject | None = None) -> list:
+    """The layers version 0.6.0 drew the PlanetScope images in by themselves: their own
+    combined layer and footprints layer (:data:`~.core.imagerysource.LEGACY_LAYER_PROPERTIES`)."""
+    project = QgsProject.instance() if project is None else project
+    found = []
+    for layer in project.mapLayers().values():
+        getter = getattr(layer, "customProperty", None)
+        if getter is not None and any(getter(name, "") for name in rules.LEGACY_LAYER_PROPERTIES):
+            found.append(layer)
+    return found
 
 
 def _instant(text: str) -> datetime | None:
@@ -578,20 +595,22 @@ def _instant(text: str) -> datetime | None:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
-def footprints_layer(
-    project: QgsProject | None = None, catalogue: rules.Catalogue = rules.PURCHASED
-) -> QgsVectorLayer | None:
-    """The footprints layer of one catalogue, if the project has it."""
+def footprints_layer(project: QgsProject | None = None) -> QgsVectorLayer | None:
+    """The footprints layer, if the project has it."""
     project = QgsProject.instance() if project is None else project
     for layer in project.mapLayers().values():
-        if _flag(layer, catalogue.footprints_property):
+        if _flag(layer, rules.FOOTPRINTS_PROPERTY):
             return layer
     return None
 
 
 def _record_from_feature(feature) -> CaptureRecord | None:
     def text(name: str) -> str:
-        value = feature[name]
+        try:
+            value = feature[name]
+        except KeyError:
+            # A footprints layer from before it had this column.
+            return ""
         if value is None or _is_null(value):
             return ""
         return str(value).strip()
@@ -609,6 +628,7 @@ def _record_from_feature(feature) -> CaptureRecord | None:
         platform=text("platform"),
         gsd=float(gsd) if isinstance(gsd, (int, float)) else None,
         assets=tuple(part for part in text("assets").split(",") if part),
+        source=text("source") or rules.PURCHASED.key,
     )
 
 
@@ -670,8 +690,8 @@ def _repoint(layer, source: str, style: QDomDocument | None) -> bool:
 class ImageryStreaming:
     """Owns the proxy, the cache and the imagery layers for one plugin load.
 
-    What belongs to one catalogue -- its combined layer, footprints and choices -- is
-    its :class:`ImageryStack`'s: :attr:`purchased` and :attr:`planetscope`.
+    What the combined layer draws -- the catalog, the choices, the footprints and the
+    list in the panel -- is its :class:`ImageryStack`'s: :attr:`stack`.
     """
 
     def __init__(self, plugin) -> None:
@@ -695,8 +715,8 @@ class ImageryStreaming:
         #: ids asked for meanwhile, reopened when that task ends.
         self._reopening: set[str] = set()
         self._reopen_queued: set[str] = set()
-        # What the combined layers share. Images are known by capture id, which is one
-        # image in whichever catalogue lists it: refused by the server, or failing.
+        # Images are known by capture id, which is one image in whichever catalogue
+        # lists it: refused by the server, or failing.
         self._refused: set[str] = set()
         #: Images a tile could not draw, for a reason that may pass: they hide nothing
         #: until they are tried again. Swapped whole; the proxy's threads read it.
@@ -716,16 +736,14 @@ class ImageryStreaming:
         self._retry_due: float | None = None
         self._retry_turn = 0
         self._rebuild_scheduled = False
-        #: The images refused or found failing since the stacks were last worked out for
+        #: The images refused or found failing since the stack was last worked out for
         #: them: what the rebuild that is scheduled is for.
         self._rebuild_for: set[str] = set()
         #: Makes what answers which images cover which, for one catalog as read.
         self._cover_factory: Callable[[], rules.CoverTest] = imagerycover.CoverCheck
-        #: One combined layer for each catalogue: the purchased imagery, and the
-        #: PlanetScope images people requested.
-        self.purchased = ImageryStack(self, rules.PURCHASED)
-        self.planetscope = ImageryStack(self, rules.PLANETSCOPE)
-        self.stacks: tuple[ImageryStack, ...] = (self.purchased, self.planetscope)
+        #: The one combined layer: the purchased imagery and the PlanetScope images
+        #: people requested, in one order.
+        self.stack = ImageryStack(self)
         #: "Images in view": the timer that waits for the view to settle.
         self._view_timer: QTimer | None = None
         self.closed = False
@@ -764,10 +782,18 @@ class ImageryStreaming:
                 "imagery list footprint selection",
                 lambda: canvas.selectionChanged.disconnect(self._map_selection_changed),
             )
+        # A row says when its image is in none of the combined layers in the project:
+        # with one of them removed, that is asked again.
+        project = QgsProject.instance()
+        project.layersRemoved.connect(self._layers_removed)
+        teardown.add(
+            "imagery list layer removals",
+            lambda: project.layersRemoved.disconnect(self._layers_removed),
+        )
         # The plugin may be loaded into a project that is already open -- enabled,
         # upgraded, reloaded -- and no readProject follows to bring its choices.
-        for stack in self.stacks:
-            stack._load_choices()
+        self.stack._load_choices()
+        self._drop_legacy_layers()
         self.update_identity()
         self._rebase_open_layers()
         self.refresh_cache_label()
@@ -792,8 +818,7 @@ class ImageryStreaming:
         self._relay = None
         self._reopening.clear()
         self._reopen_queued.clear()
-        for stack in self.stacks:
-            stack._tiles.clear()
+        self.stack._tiles.clear()
 
     def _cache(self) -> ChunkCache:
         """The one cache instance, so its index is scanned from disk once per load."""
@@ -897,7 +922,7 @@ class ImageryStreaming:
             self._cache().bind_owner(identity.owner)
         self._prune_styles()
         if switched:
-            # The combined layers were worked out for the previous account: the catalogs
+            # The combined layer was worked out for the previous account: the catalogs
             # it may see, what it was refused, what failed for it, the tiles drawn for it.
             self._forget_account()
         if switched and proxy is not None:
@@ -913,25 +938,23 @@ class ImageryStreaming:
             QTimer.singleShot(
                 0, lambda: self._reopen([layer.id() for layer, _ in streamed_layers()])
             )
-            for stack in self.stacks:
-                if stack.on_map():
-                    # A combined layer draws nothing until this account's catalog is read.
-                    QTimer.singleShot(0, stack._load_catalog)
+            if self.stack.on_map():
+                # A combined layer draws nothing until this account's catalog is read.
+                QTimer.singleShot(0, self.stack._load_catalog)
             return
-        if before != after and identity is not None:
-            for stack in self.stacks:
-                if (
-                    stack._records is None
-                    and stack.footprints_layer() is not None
-                    and not stack.mosaic_layers()
-                ):
-                    # Somebody signed in, and the catalog went with the last sign-in: at
-                    # a sign-out, or just above for another account that had streamed
-                    # nothing. With no combined layer the reconnect below reads none, so
-                    # the footprints on the map would still be the last account's, with
-                    # Images in view empty beside them. Not for the same sign-in told of
-                    # twice: one read is under way.
-                    QTimer.singleShot(0, stack._load_catalog)
+        if (
+            before != after
+            and identity is not None
+            and self.stack._records is None
+            and self.stack.footprints_layer() is not None
+            and not self.stack.mosaic_layers()
+        ):
+            # Somebody signed in, and the catalog went with the last sign-in: at a
+            # sign-out, or just above for another account that had streamed nothing.
+            # With no combined layer the reconnect below reads none, so the footprints
+            # on the map would still be the last account's, with Images in view empty
+            # beside them. Not for the same sign-in told of twice: one read is under way.
+            QTimer.singleShot(0, self.stack._load_catalog)
         if anew:
             # Refusals belonged to the previous sign-in; this one is asked afresh.
             stale = bool(self._refused) or bool(self._failing)
@@ -946,7 +969,7 @@ class ImageryStreaming:
         if (
             identity is not None
             and wants_reconnect
-            and (self._styles or streamed_layers() or self._combined())
+            and (self._styles or streamed_layers() or self.stack.mosaic_layers())
         ):
             self._needs_reconnect = False
             QTimer.singleShot(0, self.reconnect_layers)
@@ -1062,7 +1085,7 @@ class ImageryStreaming:
                 _forget_gdal(proxy.prefix)
             self._reopen([layer.id() for layer, found in streamed_layers() if found == ref])
             service = self._service
-            combined = [stack for stack in self._combined() if stack.lists([capture_id])]
+            combined = bool(self.stack.mosaic_layers()) and self.stack.lists([capture_id])
             if service is not None and capture_id and combined:
                 # A combined layer opens images per tile; it may use the new version once
                 # prepare() has confirmed it, off the main thread, and then redraws.
@@ -1073,7 +1096,7 @@ class ImageryStreaming:
                 self.plugin.tasks.run(
                     "Reopen replaced imagery",
                     reopen,
-                    lambda _result: [stack._bump_mosaic() for stack in combined],
+                    lambda _result: self.stack._bump_mosaic(),
                     lambda _message: None,
                     busy=False,
                 )
@@ -1084,9 +1107,9 @@ class ImageryStreaming:
             log_warning(f"Streaming {capture_id} ({asset}) failed: {message}")
 
     def _schedule_rebuild(self, capture_ids: Iterable[str]) -> None:
-        """Work out again the stacks that list these images, newly refused or failing,
-        on the next turn of the event loop: once for every refusal and failed draw
-        reported until then."""
+        """Work the stack out again for these images, newly refused or failing, on the
+        next turn of the event loop: once for every refusal and failed draw reported
+        until then."""
         self._rebuild_for.update(capture_ids)
         if self._rebuild_scheduled:
             return
@@ -1096,40 +1119,27 @@ class ImageryStreaming:
     def _rebuild_changed(self) -> None:
         self._rebuild_scheduled = False
         changed, self._rebuild_for = self._rebuild_for, set()
-        if self.closed:
+        stack = self.stack
+        # Not for an image no catalog lists, such as one opened by itself for analysis:
+        # nothing of the stack depends on it.
+        if self.closed or not stack.lists(changed):
             return
-        # Each layer by itself: what changed in one neither works the other out again,
-        # with its footprints and its list, nor draws it again.
-        for stack in self._listing(changed):
-            before = stack._index
-            stack._rebuild_index()
-            if stack._index != before:
-                stack._bump_mosaic()
-
-    def _combined(self) -> list[ImageryStack]:
-        """The stacks whose combined layer is in the project."""
-        return [stack for stack in self.stacks if stack.mosaic_layers()]
-
-    def _listing(self, capture_ids: Iterable[str] | None) -> list[ImageryStack]:
-        """The stacks whose catalogue lists one of these images; every stack, given
-        ``None``."""
-        if capture_ids is None:
-            return list(self.stacks)
-        wanted = set(capture_ids)
-        return [stack for stack in self.stacks if stack.lists(wanted)]
+        before = stack._index
+        stack._rebuild_index()
+        if stack._index != before:
+            stack._bump_mosaic()
 
     def _rebuild_index(self, capture_ids: Iterable[str] | None = None) -> None:
-        """Work out again what the combined layers draw: all of them, or, given images,
-        only the layers of the catalogues that list one of them. Nothing of another
-        catalogue's stack depends on them."""
-        for stack in self._listing(capture_ids):
-            stack._rebuild_index()
+        """Work out again what the combined layer draws: always, or, given images, only
+        if a catalog lists one of them. Nothing of the stack depends on any other."""
+        if capture_ids is None or self.stack.lists(capture_ids):
+            self.stack._rebuild_index()
 
     def _bump_mosaic(self, capture_ids: Iterable[str] | None = None) -> None:
-        """Draw the combined layers again from new tiles: all of them, or, given images,
-        only the layers of the catalogues that list one of them."""
-        for stack in self._listing(capture_ids):
-            stack._bump_mosaic()
+        """Draw the combined layer again from new tiles: always, or, given images, only
+        if a catalog lists one of them."""
+        if capture_ids is None or self.stack.lists(capture_ids):
+            self.stack._bump_mosaic()
 
     def _undrawn_from_thread(self, capture_ids: Iterable[str], started: float) -> None:
         relay = self._relay
@@ -1253,9 +1263,7 @@ class ImageryStreaming:
             tried[capture_id] = _Trial(tried_at, self._waits.pop(capture_id).count)
         self._tried = tried
         self._failing = frozenset(self._waits)
-        # Always: the tiles drawn without those images are tried with them again. They
-        # are tiles of the layer whose catalogue lists them; the other is left as it was
-        # worked out, and as drawn.
+        # Always: the tiles drawn without those images are tried with them again.
         self._rebuild_index(due)
         self._bump_mosaic(due)
         self._schedule_retry(now)
@@ -1277,16 +1285,18 @@ class ImageryStreaming:
 
     def _forget_refused(self) -> None:
         """Refusals belong to one sign-in: the next is asked for every image afresh,
-        and told if it is refused too."""
+        and told if it is refused too. So is a catalogue that could not be listed: the
+        next sign-in, or another account, is told if it cannot be listed for it either."""
         self._refused.clear()
         self._seen.pop(_REFUSAL, None)
+        for catalogue in rules.CATALOGUES:
+            self._seen.pop(_unread(catalogue.key), None)
 
     def _forget_account(self) -> None:
-        """Forget what the combined layers were worked out from for one account: the
+        """Forget what the combined layer was worked out from for one account: the
         tiles drawn for it, the catalogs it may see, what it was refused and what failed
-        for it. The caller gives the layers new tile URLs."""
-        for stack in self.stacks:
-            stack._forget_account()
+        for it. The caller gives the layer new tile URLs."""
+        self.stack._forget_account()
         self._forget_refused()
         self._forget_failing()
         self._rebuild_index()
@@ -1342,18 +1352,48 @@ class ImageryStreaming:
 
         Forgotten in memory only; a project being read brings its own right after.
         """
-        for stack in self.stacks:
-            stack._forget_choices()
+        self.stack._forget_choices()
 
     def on_project_read(self) -> None:
-        for stack in self.stacks:
-            stack._load_choices()
-            # This project's choices are not the last one's: tiles drawn under those must
-            # not be served for it. The saved tile URL names no live port or token
-            # either; this gives it this session's.
-            stack._bump_mosaic()
-            if self._current() is not None and stack.on_map():
-                stack._load_catalog()
+        stack = self.stack
+        stack._load_choices()
+        # This project's choices are not the last one's: tiles drawn under those must
+        # not be served for it. The saved tile URL names no live port or token either;
+        # this gives it this session's.
+        stack._bump_mosaic()
+        self._drop_legacy_layers()
+        if self._current() is not None and stack.on_map():
+            stack._load_catalog()
+
+    def _drop_legacy_layers(self) -> None:
+        """A project saved by version 0.6.0 has the PlanetScope images in a combined
+        layer and a footprints layer of their own. Nothing draws those any more: they
+        are removed, on the next turn of the event loop, and the panel says so once.
+
+        Not while the project is being read, or the plugin loaded: other listeners are
+        still going through the layers then.
+        """
+        if legacy_layers():
+            QTimer.singleShot(0, self._remove_legacy_layers)
+
+    def _remove_legacy_layers(self) -> None:
+        if self.closed:
+            return
+        project = QgsProject.instance()
+        layers = legacy_layers(project)
+        if not layers:
+            return
+        names = "; ".join(sorted(layer.name() for layer in layers))
+        project.removeMapLayers([layer.id() for layer in layers])
+        add = "" if self.stack.mosaic_layers() else " Click Add imagery layer to draw them."
+        self.plugin._message(
+            "PlanetScope images are now drawn in the imagery layer and listed with the "
+            "purchased images under Images in view, where they start off until ticked. "
+            f"This project's separate PlanetScope layers were removed: {names}.{add}",
+            Qgis.MessageLevel.Info,
+            duration=0,
+            escape=True,
+        )
 
     def write_layer_source(self, layer, element, document) -> None:
         """Project save: write a streamed layer's source without this session's token."""
@@ -1493,7 +1533,7 @@ class ImageryStreaming:
             return
         self._prune_styles()
         layers = streamed_layers()
-        combined = self._combined()
+        combined = bool(self.stack.mosaic_layers())
         if not layers and not combined:
             return
         proxy = self.ensure_started()
@@ -1510,15 +1550,11 @@ class ImageryStreaming:
             # The images that could not be drawn are tried again, and hide again.
             failing = self._forget_failing() if afresh else frozenset()
             if failing:
-                # Every stack that lists one of them, also one whose layer is not in the
-                # project: its footprints and its list said which of its images were
-                # failing.
                 self._rebuild_index(failing)
-            for stack in combined:
-                if stack._records is None:
-                    stack._load_catalog()  # repaints the combined layer once loaded
-                elif afresh:
-                    stack._bump_mosaic()
+            if self.stack._records is None:
+                self.stack._load_catalog()  # repaints the combined layer once loaded
+            elif afresh:
+                self.stack._bump_mosaic()
         if not layers:
             return
         broken = [
@@ -1595,10 +1631,10 @@ class ImageryStreaming:
         if self._current() is None:
             self.plugin._fail("Sign in first: streaming checks your imagery access.")
             return
-        if wanted in rules.PURCHASED.assets:
-            self.purchased.add_mosaic(wanted)
+        if wanted in rules.MOSAIC_ASSETS:
+            self.stack.add_mosaic(wanted)
             return
-        layer = self.purchased.footprints_layer()
+        layer = self.stack.footprints_layer()
         selected = []
         if layer is not None:
             selected = [
@@ -1624,8 +1660,8 @@ class ImageryStreaming:
                 "to one, or select some, and click Stream imagery again.",
                 Qgis.MessageLevel.Info,
             )
-            if self.purchased.footprints_layer() is None:
-                self.purchased.show_footprints(quiet=True)
+            if self.stack.footprints_layer() is None:
+                self.stack.show_footprints(quiet=True)
             return
         self.stream(None, wanted, bbox=bbox)
 
@@ -1757,7 +1793,7 @@ class ImageryStreaming:
     def _add_streamed(self, proxy, results, wanted: str, extra: int) -> None:
         project = QgsProject.instance()
         broken = {ref: layer for layer, ref in streamed_layers(project) if not _usable(layer)}
-        added, repaired, problems, limited = [], [], [], []
+        added, repaired, problems, limited, instead = [], [], [], [], []
         # Each new layer goes on top of the group, so the oldest goes in first: the newest
         # capture ends up on top, the order the combined layer draws in.
         results = sorted(results, key=lambda result: rules.stack_key(result[0]))
@@ -1805,16 +1841,11 @@ class ImageryStreaming:
             group.insertLayer(_first_raster_index(group), layer)
             added.append(layer.name())
             if ref.asset != wanted:
-                problems.append(
-                    f"{name}: no {rules.ASSET_LABELS.get(wanted, wanted)} image, so "
-                    f"{rules.ASSET_LABELS.get(ref.asset, ref.asset)} was added"
-                )
+                # Added all the same, so nothing of it is a problem: said apart.
+                instead.append(f"{name} as {rules.ASSET_LABELS.get(ref.asset, ref.asset)}")
         self.refresh_cache_label()
         if not results:
-            self.plugin._message(
-                "No imagery covers this view. Zoom out, or show the footprints.",
-                Qgis.MessageLevel.Warning,
-            )
+            self.plugin._message(self._none_in_view_text(), Qgis.MessageLevel.Warning)
             return
         parts = []
         if added:
@@ -1830,6 +1861,12 @@ class ImageryStreaming:
                 + "; ".join(limited)
                 + "."
             )
+        if instead:
+            parts.append(
+                f"No {rules.ASSET_LABELS.get(wanted, wanted)} image, so another was added: "
+                + "; ".join(instead)
+                + "."
+            )
         if extra:
             parts.append(
                 f"{extra} more image(s) cover this view; show the footprints and select them."
@@ -1842,12 +1879,37 @@ class ImageryStreaming:
         )
         self.plugin._message(" ".join(parts), level, escape=True)
 
+    def _none_in_view_text(self) -> str:
+        """What is said when no image was found for the view. The search is of the
+        purchased imagery alone, so where the one list and the one footprints layer show
+        images of another catalogue in view, it says how one of those is opened."""
+        box = self._canvas_bbox(quiet=True)
+        polygon = self._view_polygon() if box is not None else None
+        others = [
+            record
+            for record in imagerylist.in_view(self.stack._records or (), box, polygon)
+            if record.catalogue is not rules.PURCHASED
+        ]
+        if not others:
+            return "No imagery covers this view. Zoom out, or show the footprints."
+        labels = " and ".join(dict.fromkeys(record.catalogue.label for record in others))
+        return (
+            f"No purchased imagery covers this view. {len(others)} {labels} image(s) are "
+            "in view: select a footprint and click Add imagery layer to open that image "
+            f"on its own, as its {rules.ASSET_LABELS[rules.DEFAULT_ASSET]} image."
+        )
+
     # --- the map view ------------------------------------------------------------------------
 
     def _view_changed(self) -> None:
         """The map moved: list the images in view again once it stops."""
         if self._view_timer is not None and not self.closed:
             self._view_timer.start()
+
+    def _layers_removed(self, _layer_ids) -> None:
+        """Layers left the project, a combined layer perhaps: list the images again, once
+        for all that go together."""
+        self._view_changed()
 
     def _view_centre(self) -> tuple[float, float] | None:
         try:
@@ -1898,53 +1960,48 @@ class ImageryStreaming:
             return None
         return rules.zoom_drawn(metres)
 
-    # --- what is each stack's to do ----------------------------------------------------------
+    # --- what is the stack's to do -------------------------------------------------------------
 
     def _render_tile(self, tile: TileRef) -> bytes:
-        """One tile of a combined layer: of the catalogue its URL names. Proxy thread."""
-        for stack in self.stacks:
-            if stack.catalogue.key == tile.catalogue:
-                return stack._render_tile(tile)
-        return imagerymosaic.empty_tile()
+        """One tile of the combined layer. Proxy thread."""
+        return self.stack._render_tile(tile)
 
     def _capture_in_view(self, layer) -> CaptureRef | None:
         """The image a combined layer draws at the centre of the view, for valid time."""
-        for stack in self.stacks:
-            if stack._mosaic_asset(layer):
-                return stack._capture_in_view(layer)
-        return None
+        return self.stack._capture_in_view(layer)
 
     def refresh_view_list(self) -> None:
-        """List the images in view again, in each catalogue's list. Main thread."""
-        for stack in self.stacks:
-            stack.refresh_view_list()
+        """List the images in view again. Main thread."""
+        self.stack.refresh_view_list()
 
     def _map_selection_changed(self, layer) -> None:
-        """Features selected on the map: a footprints layer's are its list's rows."""
-        for stack in self.stacks:
-            stack._map_selection_changed(layer)
+        """Features selected on the map: the footprints layer's are the list's rows."""
+        self.stack._map_selection_changed(layer)
 
 
 class ImageryStack:
-    """One catalogue's combined layer, with its footprints and its list in the panel.
+    """The combined layer, with the footprints and the list in the panel.
 
-    There is one for the purchased imagery and one for the PlanetScope images people
-    requested (:data:`~.core.imagerysource.CATALOGUES`). Each reads its own catalogue and
-    keeps its own choices, order and tiles, so that nothing done to one layer draws the
-    other again. What the two share is :class:`ImageryStreaming`'s: the proxy, the cache,
-    who is signed in, and which images were refused or cannot be drawn just now, which
-    are known by capture id and so mean the same in either.
+    One stack for every image the account may see: the purchased imagery and the
+    PlanetScope images people requested, read from the server's two catalogues
+    (:data:`~.core.imagerysource.CATALOGUES`) and drawn in one order, with one set of
+    choices, in one layer. A PlanetScope image is off until somebody ticks it
+    (:attr:`~.core.imagerysource.Catalogue.starts_off`). The proxy, the cache, who is
+    signed in, and which images were refused or cannot be drawn just now are
+    :class:`ImageryStreaming`'s.
 
     Main thread, apart from :meth:`_render_tile`.
     """
 
-    def __init__(self, streaming: ImageryStreaming, catalogue: rules.Catalogue) -> None:
+    def __init__(self, streaming: ImageryStreaming) -> None:
         self.streaming = streaming
-        self.catalogue = catalogue
         # The catalog the layer draws from, what somebody turned off or on, and a
         # generation in its tile URLs that moves whenever what it shows changes, so QGIS
         # never keeps drawing tiles it cached from before.
         self._records: tuple[CaptureRecord, ...] | None = None
+        #: Each catalogue as last read, by its key: what ``_records`` is put together
+        #: from, and what stands for a catalogue whose next read fails.
+        self._listed: dict[str, tuple[CaptureRecord, ...]] = {}
         self._hidden: set[str] = set()
         self._shown: set[str] = set()
         #: The order somebody dragged images into, top first; empty: newest on top.
@@ -1956,6 +2013,9 @@ class ImageryStack:
         self._states: dict[str, rules.StackState] = {}
         #: Images off only because newer images cover them, and nobody turned them on.
         self._covered: frozenset[str] = frozenset()
+        #: PlanetScope images off only because they start off: under no image that
+        #: covers them, and nobody ticked them.
+        self._waiting: frozenset[str] = frozenset()
         #: Answers which images cover which, for one catalog; a new catalog, a new one.
         self._cover_test: rules.CoverTest | None = None
         self._cover_records: tuple[CaptureRecord, ...] | None = None
@@ -1980,20 +2040,20 @@ class ImageryStack:
     # --- its layers ----------------------------------------------------------------------------
 
     def footprints_layer(self, project: QgsProject | None = None) -> QgsVectorLayer | None:
-        return footprints_layer(project, self.catalogue)
+        return footprints_layer(project)
 
     def mosaic_layers(self, project: QgsProject | None = None) -> list[QgsRasterLayer]:
-        return mosaic_layers(project, self.catalogue)
+        return mosaic_layers(project)
 
     def _mosaic_asset(self, layer) -> str:
-        return _mosaic_asset(layer, self.catalogue)
+        return _mosaic_asset(layer)
 
     def on_map(self) -> bool:
-        """Whether the project has its footprints layer or a combined layer of it."""
+        """Whether the project has the footprints layer or a combined layer."""
         return self.footprints_layer() is not None or bool(self.mosaic_layers())
 
     def lists(self, capture_ids: Iterable[str]) -> bool:
-        """Whether its catalog, as last read, has any of these images."""
+        """Whether the catalog, as last read, has any of these images."""
         wanted = set(capture_ids)
         return any(record.capture_id in wanted for record in self._records or ())
 
@@ -2004,6 +2064,7 @@ class ImageryStack:
         self._undrawn_at.clear()
         # The catalog is per account too: what one may see is not what another may.
         self._records = None
+        self._listed = {}
 
     def _forget_choices(self) -> None:
         """The last project's choices are not the next one's. In memory only."""
@@ -2018,9 +2079,7 @@ class ImageryStack:
     def show_footprints(self, quiet: bool = False) -> None:
         if self.streaming._current() is None:
             if not quiet:
-                self.plugin._fail(
-                    f"Sign in first: the {self.catalogue.noun} catalog needs your account."
-                )
+                self.plugin._fail("Sign in first: the imagery catalog needs your account.")
             return
         self._load_catalog(footprints=True, announce=not quiet)
 
@@ -2028,15 +2087,33 @@ class ImageryStack:
         self,
         then: Callable[[], None] | None = None,
         *,
+        after: Callable[[], None] | None = None,
         footprints: bool = False,
         announce: bool = False,
     ) -> None:
-        """Fetch the catalog, then refresh the footprints and the combined layer."""
+        """Fetch the catalog, then refresh the footprints and the combined layer.
+
+        Both of the server's catalogues, each in a task of its own, one after the other,
+        put together into one (:meth:`_merge`). The purchased imagery's is read first and
+        shown as soon as it is: it does not wait for the PlanetScope images', which are
+        added when they arrive, and stand as last read meanwhile. ``then`` runs once the
+        purchased imagery is shown; ``after``, and what ``announce`` says, once every
+        catalogue was tried.
+
+        The purchased imagery's has to be read: without it the read fails. The
+        PlanetScope images' may fail -- a server from before it had them, say -- and then
+        they stand as last read, the rest is shown, and a warning says so.
+        """
         identity = self.streaming._current()
         if identity is None:
             return
+        #: Each catalogue read here, by its key; why another could not be; and the
+        #: name of the footprints layer, once this read has filled it.
+        found: dict[str, tuple[list[CaptureRecord], int | None, bool]] = {}
+        problems: dict[str, str] = {}
+        filled: list[str] = []
 
-        def read(feedback):
+        def read(feedback, catalogue):
             """Every page, newest first: the records, the count, and how the read went."""
             records: list[CaptureRecord] = []
             listed: set[str] = set()
@@ -2046,13 +2123,13 @@ class ImageryStack:
             for _page in range(FOOTPRINT_MAX_PAGES):
                 document = client.fetch_imagery_catalog(
                     identity.base_url,
-                    identity.catalog(self.catalogue),
+                    identity.catalog(catalogue),
                     identity.authcfg,
                     feedback,
                     offset=offset,
                     limit=FOOTPRINT_PAGE,
                 )
-                page, next_offset, total = rules.parse_catalog(document)
+                page, next_offset, total = rules.parse_catalog(document, catalogue.key)
                 for record in page:
                     if record.capture_id in listed:
                         repeated = True
@@ -2065,61 +2142,169 @@ class ImageryStack:
             # Every page allowed was read and the catalog has more.
             return records, total, repeated, True
 
-        def work(feedback):
+        def read_whole(feedback, catalogue):
             # Pages are counted from the newest image: one added between two requests
             # pushes the last image of a page onto the next as well, and is itself on
             # neither. So a repeat means an image is missing: read again from the top.
             # Should images keep arriving, the last read stands, each image listed once.
             for _attempt in range(CATALOG_READS):
-                records, total, repeated, cut_short = read(feedback)
+                records, total, repeated, cut_short = read(feedback, catalogue)
                 if not repeated or feedback.isCanceled():
                     break
             return records, total, cut_short
 
-        def done(result):
-            records, total, cut_short = result
-            self._records = tuple(records)
+        def show(first: bool) -> None:
+            """Draw from the catalogues as they now stand."""
+            records = self._merge()
+            if not first and records == self._records:
+                # A later catalogue that lists what it did before, or could not be
+                # read: what is shown already stands.
+                return
+            drew = self._draws()
+            self._records = records
             refill = footprints or self.footprints_layer() is not None
             # First, so the footprints are filled knowing which images are covered. The
             # filling gives every outline its colour itself: no need to recolour the old
             # features it is about to replace.
             self._rebuild_index(footprints=not refill)
-            layer = self._fill_footprints(records) if refill else None
-            self._bump_mosaic()
-            if announce and layer is not None:
+            if refill:
+                filled[:] = [self._fill_footprints(records).name()]
+            # A later catalogue's images are mostly off until ticked: the layer is drawn
+            # again for them only where what it draws has changed.
+            if first or self._draws() != drew:
+                self._bump_mosaic()
+
+        def finish() -> None:
+            records = self._records or ()
+            unread = self._unread_text(problems)
+            if announce and filled:
                 shown = sum(1 for record in records if record.footprint_wkt)
-                more = (
-                    f" The catalog lists {total}; only the newest {len(records)} were loaded."
-                    if cut_short and total is not None and total > len(records)
-                    else ""
-                )
+                planet = sum(1 for record in records if record.footprint_wkt and record.starts_off)
+                among = f", {planet} of them {rules.PLANETSCOPE.label}" if planet else ""
+                more = ""
+                for key, (listed, total, cut_short) in found.items():
+                    if cut_short and total is not None and total > len(listed):
+                        whose = "" if key == rules.PURCHASED.key else f"{self._label(key)} "
+                        more += (
+                            f" The {whose}catalog lists {total}; only the newest "
+                            f"{len(listed)} were loaded."
+                        )
                 self.plugin._message(
-                    f"Showing {shown} {self.catalogue.noun} footprint(s) in "
-                    f"{layer.name()!r}.{more}"
-                    f"{self._covered_text()}",
-                    Qgis.MessageLevel.Success,
+                    f"Showing {shown} imagery footprint(s) in {filled[0]!r}{among}."
+                    f"{more}{self._covered_text()}{self._waiting_text()}{unread}",
+                    Qgis.MessageLevel.Warning if unread else Qgis.MessageLevel.Success,
                     escape=True,
                 )
-            if then is not None:
-                then()
+            elif unread:
+                # Nobody asked for this read. Every catalogue is marked as said here,
+                # not only the first that is news.
+                news = [key for key in problems if self.streaming._first_time(_unread(key), 3600)]
+                if news:
+                    self.plugin._message(unread.strip(), Qgis.MessageLevel.Warning, escape=True)
+            if after is not None:
+                after()
 
-        self.plugin._run_read_task(f"Load the {self.catalogue.noun} catalog", work, done)
+        def load(position: int) -> None:
+            catalogue = rules.CATALOGUES[position]
+            first = position == 0
+
+            def work(feedback):
+                try:
+                    return read_whole(feedback, catalogue), ""
+                except BackendError as exc:
+                    # Raised whole for the purchased imagery, and for a sign-in that ran
+                    # out whichever catalogue said so: the read-task wrapper renews the
+                    # sign-in and reads again.
+                    if catalogue is rules.PURCHASED or getattr(exc, "status", None) == 401:
+                        raise
+                    return None, rules.scrub(str(exc))
+
+            def done(result):
+                listing, problem = result
+                if listing is None:
+                    problems[catalogue.key] = problem
+                else:
+                    found[catalogue.key] = listing
+                    self._listed[catalogue.key] = tuple(listing[0])
+                    # Read: should it not be the next time, that is news again.
+                    self.streaming._seen.pop(_unread(catalogue.key), None)
+                show(first)
+                if first and then is not None:
+                    then()
+                if position + 1 < len(rules.CATALOGUES):
+                    load(position + 1)
+                else:
+                    finish()
+
+            what = "imagery catalog" if first else f"{catalogue.label} images"
+            self.plugin._run_read_task(f"Load the {what}", work, done)
+
+        load(0)
+
+    def _draws(self) -> tuple[tuple[str, ...], frozenset[str]]:
+        """What the combined layer draws, as last worked out: the images that are on,
+        top first, and those read even where another hides them. While this stays the
+        same, so does every tile."""
+        index = self._index
+        return (
+            tuple(r.capture_id for r in self._drawn if r.capture_id not in index.hidden),
+            index.chosen,
+        )
+
+    def _merge(self) -> tuple[CaptureRecord, ...]:
+        """Every image the catalogues list, as last read: each once, the purchased
+        imagery's first. An image two catalogues list is the earlier one's."""
+        records: list[CaptureRecord] = []
+        seen: set[str] = set()
+        for catalogue in rules.CATALOGUES:
+            for record in self._listed.get(catalogue.key, ()):
+                if record.capture_id not in seen:
+                    seen.add(record.capture_id)
+                    records.append(record)
+        return tuple(records)
+
+    @staticmethod
+    def _label(key: str) -> str:
+        """What a catalogue's images are called, by its key."""
+        return next((c.label for c in rules.CATALOGUES if c.key == key), key)
+
+    def _unread_text(self, problems: dict[str, str]) -> str:
+        """A line on the catalogues that could not be read, for a message: empty when
+        every one was."""
+        if not problems:
+            return ""
+        parts = []
+        for key, reason in problems.items():
+            kept = " They are shown as last read." if self._listed.get(key) else ""
+            parts.append(f" The {self._label(key)} images could not be listed ({reason}).{kept}")
+        return "".join(parts) + " Show imagery footprints reads them again."
 
     def _fill_footprints(self, records: Iterable[CaptureRecord]) -> QgsVectorLayer:
         project = QgsProject.instance()
         layer = self.footprints_layer(project)
+        old = None
+        if layer is not None and layer.fields().indexOf("source") < 0:
+            # Made by a version that drew the purchased imagery alone: nothing in it
+            # says which catalogue lists an image. A scratch layer, filled anew here
+            # whenever the catalog is read, so a new one takes its place: where the old
+            # one was in the layer tree, ticked or unticked as it was.
+            old, layer = layer, None
         if layer is None:
             fields = "&".join(f"field={name}:{kind}" for name, kind in _FOOTPRINT_FIELDS)
             layer = QgsVectorLayer(
                 f"MultiPolygon?crs=EPSG:4326&{fields}&index=yes",
-                self.catalogue.footprints_name,
+                rules.FOOTPRINTS_NAME,
                 "memory",
             )
-            layer.setCustomProperty(self.catalogue.footprints_property, True)
+            layer.setCustomProperty(rules.FOOTPRINTS_PROPERTY, True)
             layer.setCustomProperty(_SKIP_MEMORY_CHECK, 1)
-            _style_footprints(layer, self.catalogue.colour)
+            _style_footprints(layer)
             project.addMapLayer(layer, False)
-            _imagery_group(project).insertLayer(0, layer)
+            if old is None or not _take_place(project, old, layer):
+                _imagery_group(project).insertLayer(0, layer)
+            if old is not None:
+                # Last: its group is never left empty meanwhile.
+                project.removeMapLayer(old.id())
         provider = layer.dataProvider()
         provider.truncate()
         self._footprint_ids = None
@@ -2139,6 +2324,7 @@ class ImageryStack:
                     record.gsd,
                     ",".join(record.assets),
                     0 if record.capture_id in self._index.hidden else 1,
+                    record.source,
                 ]
             )
             feature.setGeometry(QgsGeometry.fromWkt(record.footprint_wkt))
@@ -2150,13 +2336,6 @@ class ImageryStack:
         return layer
 
     # --- the combined layer ------------------------------------------------------------------
-
-    def add_layer(self) -> None:
-        """Its section's Add layer button, where there is one rendering to add."""
-        if self.streaming._current() is None:
-            self.plugin._fail("Sign in first: streaming checks your imagery access.")
-            return
-        self.add_mosaic(self.catalogue.assets[0])
 
     def add_mosaic(self, asset: str) -> None:
         """Add the one layer that draws every image, or show it if it is already there."""
@@ -2178,23 +2357,29 @@ class ImageryStack:
             return
         if self.footprints_layer() is None:
             # Footprints first: they show where the imagery is, and in an empty project
-            # they are what the map zooms to, rather than the whole world.
-            self._load_catalog(lambda: self._add_mosaic_layer(asset), footprints=True)
+            # they are what the map zooms to, rather than the whole world. The layer is
+            # added as soon as the purchased imagery is listed, and said to be once the
+            # PlanetScope images are too: how many of those start off is part of it.
+            self._load_catalog(
+                lambda: self._add_mosaic_layer(asset, announce=False),
+                after=lambda: self._announce_added(asset),
+                footprints=True,
+            )
         else:
             self._add_mosaic_layer(asset)
             if self._records is None:
                 self._load_catalog()
 
-    def _add_mosaic_layer(self, asset: str) -> None:
+    def _add_mosaic_layer(self, asset: str, *, announce: bool = True) -> None:
         if any(self._mosaic_asset(layer) == asset for layer in self.mosaic_layers()):
             return
         proxy = self.streaming.ensure_started()
-        name = self.catalogue.mosaic_name(asset)
+        name = rules.mosaic_name(asset)
         layer = QgsRasterLayer(self._mosaic_source(proxy, asset), name, "wms")
         if not layer.isValid():
-            self.plugin._fail(f"QGIS could not create the {self.catalogue.layer_words}.")
+            self.plugin._fail("QGIS could not create the imagery layer.")
             return
-        layer.setCustomProperty(self.catalogue.mosaic_property, asset)
+        layer.setCustomProperty(rules.MOSAIC_PROPERTY, asset)
         # Zoomed out past the first imagery zoom, the footprints say where imagery is and
         # nothing is downloaded.
         layer.setScaleBasedVisibility(True)
@@ -2202,24 +2387,29 @@ class ImageryStack:
         project = QgsProject.instance()
         group = _imagery_group(project)
         project.addMapLayer(layer, False)
-        group.insertLayer(_combined_index(group, self.catalogue), layer)
-        self._announce_mosaic(layer, added=True)
+        group.insertLayer(_first_raster_index(group), layer)
+        # A row says when its image is in none of the combined layers in the project.
+        self.refresh_view_list()
+        if announce:
+            self._announce_mosaic(layer, added=True)
+
+    def _announce_added(self, asset: str) -> None:
+        """Say that the combined layer of this rendering was added, if it was."""
+        for layer in self.mosaic_layers():
+            if self._mosaic_asset(layer) == asset:
+                self._announce_mosaic(layer, added=True)
+                return
 
     def _announce_mosaic(self, layer, *, added: bool) -> None:
         scale = rules.zoom_scale(rules.MOSAIC_MIN_ZOOM) * 1.2
         first = f"Added {layer.name()!r}" if added else f"{layer.name()!r} is on"
         order = "in the order you dragged" if self._custom_order else "newer images on top"
-        every = (
-            "every image you can access"
-            if self.catalogue is rules.PURCHASED
-            else f"every {self.catalogue.noun} image you can access"
-        )
         self.plugin._message(
-            f"{first}: {every}, drawn when zoomed in past "
+            f"{first}: every image you can access, drawn when zoomed in past "
             f"1:{scale:,.0f}, {order}. Only the tiles in view are downloaded. "
-            f"{self.catalogue.list_place}, tick images on or off and drag them to "
+            "Under Images in view in the panel, tick images on or off and drag them to "
             "reorder."
-            f"{self._covered_text()}",
+            f"{self._covered_text()}{self._waiting_text(self._mosaic_asset(layer) or None)}",
             Qgis.MessageLevel.Success,
             escape=True,
         )
@@ -2229,7 +2419,7 @@ class ImageryStack:
         uri.setParam("type", "xyz")
         uri.setParam(
             "url",
-            rules.mosaic_url(proxy.port, proxy.token, asset, self._generation, self.catalogue),
+            rules.mosaic_url(proxy.port, proxy.token, asset, self._generation),
         )
         uri.setParam("zmin", str(rules.MOSAIC_MIN_ZOOM))
         uri.setParam("zmax", str(rules.MOSAIC_MAX_ZOOM))
@@ -2267,21 +2457,31 @@ class ImageryStack:
 
         ``asked`` are the images somebody has just turned on or off. Such a choice is
         remembered only where it differs from what the layer does by itself: an image
-        turned on is remembered if images over it cover it, one turned off if they do
-        not. So turning an image off and on again leaves it as it was, and an image never
-        stays on, and downloaded, under images that come to cover it later, unless
-        somebody turned it on while it was covered.
+        turned on is remembered if images over it cover it or it starts off, as a
+        PlanetScope image does, and the layer can draw it; one turned off if neither. So
+        turning an image off and on again leaves it as it was, and an image never stays
+        on, and downloaded, under images that come to cover it later, unless somebody
+        turned it on while it was covered.
         """
         records = self._records or ()
         if self._cover_test is None or self._cover_records is not records:
             self._cover_test = self.streaming._cover_factory()
             self._cover_records = records
+        # An image with no rendering the layer draws has no tick box, and a tick given
+        # it all the same -- by Show all images, or Show selected images -- is nothing
+        # to keep: it would colour the outline as drawn, and be saved with the project.
+        undrawable = {
+            record.capture_id
+            for record in records
+            if not set(record.assets).intersection(rules.MOSAIC_ASSETS)
+        }
+        self._shown.difference_update(undrawable)
         drawn = rules.stack_order(records, self._order)
         ranks = rules.stack_ranks(drawn)
         choices = dict.fromkeys(self._hidden, False)
         choices.update(dict.fromkeys(self._shown, True))
-        # Refusals are kept for both catalogues together. Only those of its own images
-        # count here: an image refused in one layer must not draw the other again.
+        # Only those of the images listed: one opened by itself for analysis that no
+        # catalog lists is nothing of the stack's.
         refused = self.streaming._refused.intersection(record.capture_id for record in records)
         states = rules.resolve_stack(
             records,
@@ -2289,12 +2489,11 @@ class ImageryStack:
             self._cover_test,
             unusable=refused | self.streaming._failing,
             ranks=ranks,
-            assets=self.catalogue.assets,
         )
         for capture_id in asked:
             state = states.get(capture_id)
-            # Shown and not covered, or covered and not shown: what the layer would do.
-            if state is not None and state.shown != state.covered:
+            # As the layer would draw it, or leave it out, with nobody choosing.
+            if state is not None and state.shown == state.by_itself:
                 self._shown.discard(capture_id)
                 self._hidden.discard(capture_id)
         self._drawn = tuple(drawn)
@@ -2307,6 +2506,16 @@ class ImageryStack:
             capture_id
             for capture_id, state in states.items()
             if state.covered and not state.shown and capture_id not in off
+        )
+        self._waiting = frozenset(
+            capture_id
+            for capture_id, state in states.items()
+            if state.starts_off
+            and not state.covered
+            and not state.shown
+            and capture_id not in refused
+            # Nor one with no tick box to tick.
+            and capture_id not in undrawable
         )
         left_out = {capture_id for capture_id, state in states.items() if not state.shown}
         self._index = rules.MosaicIndex(
@@ -2333,7 +2542,7 @@ class ImageryStack:
         if service is None or proxy is None:
             raise ClosedError("Imagery streaming has stopped.")
         service.check_open()
-        if tile.asset not in self.catalogue.assets or tile.z < rules.MOSAIC_MIN_ZOOM:
+        if tile.asset not in rules.MOSAIC_ASSETS or tile.z < rules.MOSAIC_MIN_ZOOM:
             return imagerymosaic.empty_tile()
         cached = self._tiles.get(tile)
         if cached is not None:
@@ -2390,14 +2599,30 @@ class ImageryStack:
         """A line on the images that start off, for messages: empty when there are none."""
         if not self._covered:
             return ""
-        way = (
-            "Tick one under Images in view, or select it and use Show selected images, "
-            if self.catalogue.selection_buttons
-            else "Tick one under Images in view "
-        )
         return (
             f" {len(self._covered)} image(s) wholly under {self._above()} start off and are "
-            f"not downloaded; their outlines are grey. {way}to draw it anyway."
+            "not downloaded; their outlines are grey. Tick one under Images in view, or "
+            "select it and use Show selected images, to draw it anyway."
+        )
+
+    def _waiting_text(self, asset: str | None = None) -> str:
+        """A line on the PlanetScope images that are off until ticked, for messages:
+        empty when there are none.
+
+        ``asset``: for a message about the combined layer of that rendering. Only the
+        images that layer would draw once ticked are counted: a PlanetScope image has no
+        NIR image, and a tick on it changes nothing in the NIR layer.
+        """
+        count = sum(
+            1
+            for record in self._records or ()
+            if record.capture_id in self._waiting and (asset is None or asset in record.assets)
+        )
+        if not count:
+            return ""
+        return (
+            f" {count} {rules.PLANETSCOPE.label} image(s) start off and are "
+            "not downloaded: tick one under Images in view to draw it."
         )
 
     def _above(self) -> str:
@@ -2408,18 +2633,14 @@ class ImageryStack:
     def hide_selected(self) -> None:
         capture_ids = self._selected_ids()
         if not capture_ids:
-            self.plugin._fail(
-                f"Select footprints in the {self.catalogue.footprints_name} layer first."
-            )
+            self.plugin._fail(f"Select footprints in the {rules.FOOTPRINTS_NAME} layer first.")
             return
         self.hide_images(capture_ids)
 
     def show_selected(self) -> None:
         capture_ids = self._selected_ids()
         if not capture_ids:
-            self.plugin._fail(
-                f"Select footprints in the {self.catalogue.footprints_name} layer first."
-            )
+            self.plugin._fail(f"Select footprints in the {rules.FOOTPRINTS_NAME} layer first.")
             return
         self.show_images(capture_ids)
 
@@ -2431,6 +2652,11 @@ class ImageryStack:
         (self._shown if shown else self._hidden).update(wanted)
         self._choices_changed(wanted)
         return wanted
+
+    def _on(self) -> set[str]:
+        """The images that are on: drawn, or would be could they be read just now."""
+        on = {capture_id for capture_id, state in self._states.items() if state.shown}
+        return on - self.streaming._refused
 
     def _on_though_covered(self, capture_ids: Iterable[str]) -> int:
         """How many of these images are drawn although images over them cover them."""
@@ -2445,8 +2671,7 @@ class ImageryStack:
         """Leave these images out of the combined layer."""
         wanted = self._choose(capture_ids, False)
         self.plugin._message(
-            f"Left {len(wanted)} image(s) out of the {self.catalogue.layer_words}; "
-            "their outlines turn "
+            f"Left {len(wanted)} image(s) out of the imagery layer; their outlines turn "
             "grey. Show selected images or Show all images brings them back."
         )
 
@@ -2462,33 +2687,43 @@ class ImageryStack:
             if covered
             else ""
         )
-        self.plugin._message(
-            f"The {self.catalogue.layer_words} draws the {len(wanted)} image(s).{under}"
-        )
+        self.plugin._message(f"The imagery layer draws the {len(wanted)} image(s).{under}")
 
     def show_all(self) -> None:
-        """Draw every image, those under newer images too, as a tick on each would."""
+        """Draw every image, those under newer images and the PlanetScope images too, as
+        a tick on each would."""
         if self._records is None and self.streaming._current() is not None:
-            # Which images are under newer ones is not known before the catalog is.
-            self._load_catalog(self.show_all)
+            # Which images are under newer ones is not known before the catalog is, nor
+            # which PlanetScope images there are before theirs is.
+            self._load_catalog(after=self.show_all)
             return
-        count = len(self._hidden)
+        on, waiting = self._on(), self._waiting
         self._hidden.clear()
         everything = {record.capture_id for record in self._records or ()}
         self._shown.update(everything)
         self._choices_changed(everything)
+        # Every image this turned on: left out by somebody, under other images, or off
+        # until ticked.
+        brought = self._on() - on
         # Counted once every image is on: bringing back the image on top is what puts
         # the images under it under a newer image again.
         covered = self._on_though_covered(everything)
+        # One that is now under another image is counted with those, not twice.
+        planet = sum(1 for capture_id in brought & waiting if not self._states[capture_id].covered)
+        among = []
+        if covered:
+            among.append(
+                f"{covered} image(s) under {self._above()}, now downloaded as you view them"
+            )
+        if planet:
+            among.append(f"{planet} {rules.PLANETSCOPE.label} image(s) that were off until ticked")
         under = (
-            f" That includes {covered} image(s) under {self._above()}, now downloaded as "
-            "you view them; Reset to defaults leaves them out again."
-            if covered
+            f" That includes {' and '.join(among)}; Reset to defaults leaves them out again."
+            if among
             else ""
         )
         self.plugin._message(
-            f"The {self.catalogue.layer_words} draws every image again "
-            f"({count} brought back).{under}"
+            f"The imagery layer draws every image again ({len(brought)} brought back).{under}"
         )
 
     def set_image_shown(self, capture_id: str, shown: bool) -> None:
@@ -2531,9 +2766,14 @@ class ImageryStack:
             if self._covered
             else ""
         )
+        waiting = (
+            f" {len(self._waiting)} {rules.PLANETSCOPE.label} image(s) are off until ticked."
+            if self._waiting
+            else ""
+        )
         self.plugin._message(
             f"Back to the defaults: forgot {count} choice(s) about images{order}. The "
-            f"{self.catalogue.layer_words} draws the newest images on top.{off}"
+            f"imagery layer draws the newest images on top.{off}{waiting}"
         )
 
     def _choices_changed(self, asked: Iterable[str] = ()) -> None:
@@ -2544,29 +2784,40 @@ class ImageryStack:
         self._bump_mosaic()
 
     def _load_choices(self) -> None:
-        def read(key: str) -> list[str]:
+        def read(key: str) -> tuple[list[str], bool]:
+            """The capture ids kept under ``key``, and whether the project has it."""
             try:
-                value, _found = QgsProject.instance().readEntry(_PROJECT_SCOPE, key, "")
+                value, found = QgsProject.instance().readEntry(_PROJECT_SCOPE, key, "")
             except (TypeError, ValueError):
-                value = ""
+                value, found = "", False
             text = value if isinstance(value, str) else ""
-            return list(
-                dict.fromkeys(
-                    part.lower() for part in text.split(",") if rules.valid_capture_id(part)
-                )
+            ids = dict.fromkeys(
+                part.lower() for part in text.split(",") if rules.valid_capture_id(part)
             )
+            return list(ids), bool(found)
 
-        self._hidden = set(read(self.catalogue.hidden_key))
-        self._shown = set(read(self.catalogue.shown_key)) - self._hidden
-        self._order = read(self.catalogue.order_key)
+        self._hidden = set(read(rules.HIDDEN_KEY)[0])
+        self._shown = set(read(rules.SHOWN_KEY)[0]) - self._hidden
+        self._order = read(rules.ORDER_KEY)[0]
+        # A project saved by version 0.6.0 kept the PlanetScope images' choices apart,
+        # for a layer of their own that drew every one of them unless a newer one
+        # covered it. None is brought over: here they all start off, as the message
+        # about that project's removed layers says. The ticks kept there were only for
+        # images drawn under the ones on top, which are not kept anywhere: brought over
+        # alone, they would draw the hidden images and leave out the ones that were
+        # seen. The order dragged was among those images alone. The entries are then the
+        # project's no more.
+        project = QgsProject.instance()
+        for key in rules.LEGACY_CHOICE_KEYS:
+            if read(key)[1]:
+                project.removeEntry(_PROJECT_SCOPE, key)
         self._rebuild_index()
 
     def _save_choices(self) -> None:
         project = QgsProject.instance()
-        keys = self.catalogue
-        project.writeEntry(_PROJECT_SCOPE, keys.hidden_key, ",".join(sorted(self._hidden)))
-        project.writeEntry(_PROJECT_SCOPE, keys.shown_key, ",".join(sorted(self._shown)))
-        project.writeEntry(_PROJECT_SCOPE, keys.order_key, ",".join(self._order))
+        project.writeEntry(_PROJECT_SCOPE, rules.HIDDEN_KEY, ",".join(sorted(self._hidden)))
+        project.writeEntry(_PROJECT_SCOPE, rules.SHOWN_KEY, ",".join(sorted(self._shown)))
+        project.writeEntry(_PROJECT_SCOPE, rules.ORDER_KEY, ",".join(self._order))
 
     # --- images in view ------------------------------------------------------------------------
 
@@ -2579,31 +2830,32 @@ class ImageryStack:
         dock = getattr(self.plugin, "dock", None)
         if dock is None or self.closed:
             return
-        catalogue = self.catalogue
         if self._records is None:
-            dock.set_imagery_rows(
-                [], imagerylist.summary(None, catalogue=catalogue), catalogue=catalogue.key
-            )
+            dock.set_imagery_rows([], imagerylist.summary(None))
             return
         box = self.streaming._canvas_bbox(quiet=True)
         polygon = self.streaming._view_polygon() if box is not None else None
         visible = imagerylist.in_view(self._drawn, box, polygon)
+        # With more in view than the list holds, the images that are on come first.
+        listed = imagerylist.listed(visible, self._states)
         rows = imagerylist.rows(
-            visible,
+            listed,
             self._states,
             self.streaming._refused,
             failing=self.streaming._failing,
             custom_order=self._custom_order,
-            catalogue=catalogue,
+            layers={self._mosaic_asset(layer) for layer in self.mosaic_layers()},
         )
         note = imagerylist.summary(
-            len(visible), custom_order=self._custom_order, catalogue=catalogue
+            len(visible),
+            custom_order=self._custom_order,
+            drawn_first=listed != visible[: imagerylist.ROW_LIMIT],
         )
-        dock.set_imagery_rows(rows, note, catalogue=catalogue.key)
+        dock.set_imagery_rows(rows, note)
         # Rows new to the list are selected if their footprints already are on the map.
         footprints = self.footprints_layer()
         if footprints is not None:
-            dock.select_imagery_rows(self._selected_on_map(footprints), catalogue=catalogue.key)
+            dock.select_imagery_rows(self._selected_on_map(footprints))
 
     def _footprint_index(self, layer) -> dict[str, int]:
         """The footprints layer's feature ids by capture id, read once per filling."""
@@ -2664,7 +2916,7 @@ class ImageryStack:
             or layer.id() != footprints.id()
         ):
             return
-        dock.select_imagery_rows(self._selected_on_map(footprints), catalogue=self.catalogue.key)
+        dock.select_imagery_rows(self._selected_on_map(footprints))
 
     def zoom_to_image(self, capture_id: str) -> None:
         """A row of Images in view double-clicked: show all of that image."""
@@ -2720,7 +2972,6 @@ class ImageryStack:
             asset,
             self._generation,
             self.streaming._view_zoom(),
-            self.catalogue.key,
         )
         skip = self.streaming._failing if undrawn is None else undrawn
         record = self._index.at(centre[0], centre[1], asset, skip=skip)
@@ -2760,46 +3011,53 @@ def _imagery_group(project: QgsProject):
     return group
 
 
+def _take_place(project: QgsProject, old, layer) -> bool:
+    """Put ``layer`` in the layer tree where ``old`` is, directly above it, ticked or
+    unticked as it is. ``False`` when ``old`` is not in the tree: nothing was done."""
+    node = project.layerTreeRoot().findLayer(old.id())
+    parent = node.parent() if node is not None else None
+    if parent is None:
+        return False
+    position = next(
+        (
+            index
+            for index, child in enumerate(parent.children())
+            if isinstance(child, QgsLayerTreeLayer) and child.layerId() == old.id()
+        ),
+        0,
+    )
+    added = parent.insertLayer(position, layer)
+    if added is not None:
+        added.setItemVisibilityChecked(node.itemVisibilityChecked())
+    return True
+
+
 def _first_raster_index(group) -> int:
     """Below the footprints, above earlier images: the newest stream is on top."""
     for position, node in enumerate(group.children()):
         if not (
             isinstance(node, QgsLayerTreeLayer)
             and node.layer() is not None
-            and any(
-                _flag(node.layer(), catalogue.footprints_property) for catalogue in rules.CATALOGUES
-            )
+            and _flag(node.layer(), rules.FOOTPRINTS_PROPERTY)
         ):
             return position
     return len(group.children())
 
 
-def _combined_index(group, catalogue: rules.Catalogue) -> int:
-    """Where a new combined layer of ``catalogue`` goes: below the footprints, and below
-    the combined layers of the catalogues stacked over it that stand there.
-
-    So the PlanetScope layer starts over the purchased imagery whichever was added
-    first: somebody who adds it wants to see it, and a 3 m image under a sharper one
-    would never show. After that the layer tree is the analyst's to arrange.
-    """
-    over = rules.CATALOGUES[rules.CATALOGUES.index(catalogue) + 1 :]
-    children = group.children()
-    position = _first_raster_index(group)
-    while position < len(children):
-        node = children[position]
-        layer = node.layer() if isinstance(node, QgsLayerTreeLayer) else None
-        if layer is None or not any(_mosaic_asset(layer, above) for above in over):
-            break
-        position += 1
-    return position
+def _footprint_colour() -> str:
+    """The expression that colours a footprint: grey when its image is left out of the
+    combined layer, so the map says what it is not drawing; else its catalogue's own
+    colour, so the purchased imagery and the PlanetScope images tell apart."""
+    colour = f"'{rules.PURCHASED.colour}'"
+    for catalogue in rules.CATALOGUES:
+        if catalogue is not rules.PURCHASED:
+            colour = f"if(\"source\" = '{catalogue.key}', '{catalogue.colour}', {colour})"
+    return f"if(coalesce(\"shown\", 1) = 0, '150,150,150,255', {colour})"
 
 
-def _style_footprints(layer: QgsVectorLayer, outline: str = rules.PURCHASED.colour) -> None:
-    """An outline at every scale, and a marker at the centre when zoomed far out.
-
-    ``outline`` is the colour, as QGIS writes one: each catalogue's footprints have
-    their own, so the two layers tell apart on the map.
-    """
+def _style_footprints(layer: QgsVectorLayer) -> None:
+    """An outline at every scale, and a marker at the centre when zoomed far out."""
+    outline = rules.PURCHASED.colour
     symbol = QgsFillSymbol.createSimple(
         {
             "color": "0,0,0,0",
@@ -2808,10 +3066,7 @@ def _style_footprints(layer: QgsVectorLayer, outline: str = rules.PURCHASED.colo
             "outline_width_unit": "MM",
         }
     )
-    # Left out of the combined layer: grey, so the map says what it is not drawing.
-    colour = QgsProperty.fromExpression(
-        f"if(coalesce(\"shown\", 1) = 0, '150,150,150,255', '{outline}')"
-    )
+    colour = QgsProperty.fromExpression(_footprint_colour())
     symbol.symbolLayer(0).setDataDefinedProperty(QgsSymbolLayer.Property.StrokeColor, colour)
     marker = QgsMarkerSymbol.createSimple(
         {
@@ -2834,7 +3089,9 @@ def _style_footprints(layer: QgsVectorLayer, outline: str = rules.PURCHASED.colo
     symbol.appendSymbolLayer(centre)
     layer.setRenderer(QgsSingleSymbolRenderer(symbol))
     layer.setDisplayExpression('"title" || \' · \' || left("acquired_utc", 10)')
+    planet = rules.PLANETSCOPE
     layer.setMapTipTemplate(
         '<b>[% "title" %]</b><br>[% "acquired_utc" %]<br>'
+        f"[% if(\"source\" = '{planet.key}', '{planet.label} image<br>', '') %]"
         '[% "supplier" %] [% "platform" %]<br>Images: [% "assets" %]'
     )

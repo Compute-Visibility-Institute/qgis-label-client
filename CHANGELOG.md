@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `qgis-plugin-ci` copies the
 most recent entries into `metadata.txt` at release time.
 
+## [Unreleased]
+
+### Changed
+
+- **PlanetScope images are drawn in the imagery layer and listed with the purchased
+  imagery.** The **PlanetScope · 3 m** section of the panel is gone, with its layer,
+  its footprints layer and its second list. The *CVI imagery* layer now draws both
+  kinds of image in one order, **Images in view** lists both, and **Hide selected
+  images**, **Show selected images**, **Show all images** and **Reset to defaults**
+  apply to both. *Imagery footprints* outlines purchased images in orange and
+  PlanetScope images in blue. The server is unchanged: it still keeps two catalogues,
+  and the plugin reads both.
+  - **A PlanetScope image starts off**, as in the web viewer: it is not drawn or
+    downloaded until its row is ticked, and says *Off until ticked*. Coarser than the
+    purchased imagery and mostly newer, it would otherwise lie over the sharper image
+    wherever a square was requested. Ticked, it takes its place by date, newest on top,
+    and can be dragged like any other image. **Show all images** turns these on too,
+    and says how many it turned on. The *CVI imagery · NIR* layer does not draw them:
+    its message does not ask for ticks it cannot draw, and a ticked row beside that
+    layer alone says *Only in the Visual layer*.
+  - A label drawn over the imagery layer takes the date of the image on top at the
+    middle of the view, of either kind.
+  - The purchased imagery does not wait for the PlanetScope catalogue: it is shown, and
+    the layer added, as soon as its own catalogue is read. If the PlanetScope catalogue
+    cannot be read, the purchased imagery is shown all the same and a warning says so:
+    once an hour while it stays unread, and again after a read that worked, a new
+    sign-in or another account.
+  - With more than 200 images in view, **Images in view** lists the ones that are drawn
+    first, so squares nobody ticked do not push them off the list.
+  - **Add imagery layer** with *Analysis (4-band)* says *No ... image, so another was
+    added* for an image it opened as its Visual one, apart from what was not added and
+    without a warning. With nothing selected and no purchased image in view, it points
+    to the PlanetScope images in view, which open when their footprints are selected.
+  - **A project saved with 0.6.0** loses its *CVI PlanetScope · Visual* and *PlanetScope
+    footprints* layers when it opens; a message names them. Nothing ticked, unticked or
+    dragged in the old PlanetScope list is kept: every PlanetScope image starts off.
+  - **A project saved before this version** gets a new *Imagery footprints* layer, which
+    tells the two kinds of image apart, where the old one was in the layer tree and
+    ticked or unticked as it was. A style given to the old layer is not kept.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

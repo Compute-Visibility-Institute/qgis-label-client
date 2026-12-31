@@ -62,14 +62,7 @@ from .core import recorded
 from .core.asof import AsOfMechanism
 from .core.collections import CollectionGroup
 from .core.imagerylist import ImageRow, summary
-from .core.imagerysource import (
-    ASSET_LABELS,
-    DEFAULT_ASSET,
-    PLANETSCOPE,
-    PURCHASED,
-    STREAM_LIMIT,
-    Catalogue,
-)
+from .core.imagerysource import ASSET_LABELS, DEFAULT_ASSET, STREAM_LIMIT
 from .core.registry import ClassRegistry
 from .core.tracks import Track, resolve
 from .settings import PLACEHOLDER_API_URL
@@ -181,13 +174,12 @@ class ImageList(QListWidget):
 
 
 class ImagesInView(QObject):
-    """One "Images in view" list and the line above it: the rows, their ticks, the rows
+    """The "Images in view" list and the line above it: the rows, their ticks, the rows
     selected and the order dragged.
 
-    The panel has one for each catalogue: the purchased imagery's, and the PlanetScope
-    images'. What a tick, a drag or a selection means is the controller's to say
-    (``imagerystream.ImageryStack``); this draws the rows it sends and reports what
-    somebody did to them.
+    One list for every image, purchased or PlanetScope. What a tick, a drag or a
+    selection means is the controller's to say (``imagerystream.ImageryStack``); this
+    draws the rows it sends and reports what somebody did to them.
     """
 
     #: A row was ticked or unticked: its capture id, and whether to draw the image.
@@ -199,19 +191,18 @@ class ImagesInView(QObject):
     #: A row was double-clicked: the capture id of the image to zoom to.
     zoomRequested = pyqtSignal(str)
 
-    def __init__(self, parent: QWidget, catalogue: Catalogue = PURCHASED) -> None:
+    def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.label = QLabel(summary(None, catalogue=catalogue), parent)
+        self.label = QLabel(summary(None), parent)
         self.label.setWordWrap(True)
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.list = ImageList(parent)
-        self.list.setAccessibleName(
-            "Images in view" if catalogue is PURCHASED else f"{catalogue.noun} images in view"
-        )
+        self.list.setAccessibleName("Images in view")
         self.list.setToolTip(
-            f"The images of the {catalogue.layer_words} in view, in the order drawn, top "
-            "first. Tick or untick one to draw it or leave it out; drag rows to change the "
-            "order. Selecting rows selects their footprints; double-click one to zoom to it."
+            "The images of the imagery layer in view, purchased and PlanetScope, in the "
+            "order drawn, top first. Tick or untick one to draw it or leave it out; drag "
+            "rows to change the order. Selecting rows selects their footprints; "
+            "double-click one to zoom to it."
         )
         self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
@@ -537,11 +528,6 @@ class LabelClientDock(QDockWidget):
     imageryRowsSelected = pyqtSignal(list, list)
     #: A row of "Images in view" double-clicked: zoom to that image.
     imageryZoomRequested = pyqtSignal(str)
-    #: The PlanetScope section's buttons: its footprints, its combined layer, and back to
-    #: the defaults. What is done to its list is reported by :attr:`planetscope_view`.
-    planetscopeFootprintsRequested = pyqtSignal()
-    planetscopeLayerRequested = pyqtSignal()
-    planetscopeResetChoicesRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(f"CVI Label Client — v{__version__}", parent)
@@ -589,7 +575,6 @@ class LabelClientDock(QDockWidget):
         layout.addWidget(self.track_banner)
         layout.addWidget(self._build_collections_group(container))
         layout.addWidget(self._build_imagery_group(container))
-        layout.addWidget(self._build_planetscope_group(container))
         layout.addWidget(self._build_asof_group(container))
         # Immediately below, and never inside it. Two time axes, two boxes -- see
         # _build_recorded_group.
@@ -801,9 +786,11 @@ class LabelClientDock(QDockWidget):
         layout = QVBoxLayout(group)
 
         hint = QLabel(
-            "Stream purchased imagery from the server. Only the parts in view are "
-            "downloaded, at the detail the zoom needs. Newer images draw on top; an image "
-            "wholly under newer ones starts off (grey outline) and is not downloaded. "
+            "Stream imagery from the server in one layer: the purchased imagery, and the "
+            "PlanetScope images requested in the web viewer (about 3 m to a pixel). Only "
+            "the parts in view are downloaded, at the detail the zoom needs. Newer images "
+            "draw on top; an image wholly under newer ones starts off (grey outline) and "
+            "is not downloaded. So does every PlanetScope image, until it is ticked. "
             "Under Images in view, tick images on or off and drag them to reorder.",
             group,
         )
@@ -812,8 +799,9 @@ class LabelClientDock(QDockWidget):
 
         self.imagery_footprints_button = QPushButton("Show imagery footprints", group)
         self.imagery_footprints_button.setToolTip(
-            "Add or refresh a layer outlining every image in the catalog, with a marker "
-            "at each centre when zoomed far out."
+            "Add or refresh a layer outlining every image in the catalog, purchased in "
+            "orange and PlanetScope in blue, with a marker at each centre when zoomed far "
+            "out. Click it again after a new PlanetScope request is delivered."
         )
         self.imagery_footprints_button.clicked.connect(self.imageryFootprintsRequested)
         layout.addWidget(self.imagery_footprints_button)
@@ -821,7 +809,8 @@ class LabelClientDock(QDockWidget):
         self.imagery_asset_combo = QComboBox(group)
         self.imagery_asset_combo.setToolTip(
             "Visual and NIR draw every image in one layer. Analysis (4-band) opens each "
-            "selected image as its own layer, with its raw bands."
+            "selected image as its own layer, with its raw bands. PlanetScope images have "
+            "a Visual image only."
         )
         for key in ("visual", "nir", "analysis"):
             self.imagery_asset_combo.addItem(ASSET_LABELS[key], key)
@@ -830,9 +819,9 @@ class LabelClientDock(QDockWidget):
         self.imagery_stream_button = QPushButton("Add imagery layer", group)
         self.imagery_stream_button.setToolTip(
             "Visual or NIR: one layer drawing every image you can access, newer images on "
-            "top, fetched tile by tile for the view. Analysis: the selected footprints, or "
-            f"the newest images in view (up to {STREAM_LIMIT}), each as its own layer, the "
-            "newest on top."
+            "top, fetched tile by tile for the view; a PlanetScope image once it is "
+            "ticked. Analysis: the selected footprints, or the newest purchased images in "
+            f"view (up to {STREAM_LIMIT}), each as its own layer, the newest on top."
         )
         self.imagery_stream_button.clicked.connect(
             lambda: self.imageryStreamRequested.emit(self.imagery_asset())
@@ -857,15 +846,16 @@ class LabelClientDock(QDockWidget):
         everything = QHBoxLayout()
         self.imagery_show_all_button = QPushButton("Show all images", group)
         self.imagery_show_all_button.setToolTip(
-            "Draw every image, those wholly under newer images too, which then download "
-            "as you view them."
+            "Draw every image, those wholly under newer images and the PlanetScope images "
+            "too, which then download as you view them."
         )
         self.imagery_show_all_button.clicked.connect(self.imageryShowAllRequested)
         everything.addWidget(self.imagery_show_all_button)
         self.imagery_reset_button = QPushButton("Reset to defaults", group)
         self.imagery_reset_button.setToolTip(
             "Forget every image turned on or off and the order you dragged: newest images "
-            "on top again, and those wholly under newer ones off and not downloaded."
+            "on top again, and those wholly under newer ones, and the PlanetScope images, "
+            "off and not downloaded."
         )
         self.imagery_reset_button.clicked.connect(self.imageryResetChoicesRequested)
         everything.addWidget(self.imagery_reset_button)
@@ -874,7 +864,7 @@ class LabelClientDock(QDockWidget):
         heading = QLabel("<b>Images in view</b>", group)
         heading.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(heading)
-        self.imagery_view = ImagesInView(group, PURCHASED)
+        self.imagery_view = ImagesInView(group)
         self.imagery_view.imageToggled.connect(self.imageryImageToggled)
         self.imagery_view.orderChanged.connect(self.imageryOrderChanged)
         self.imagery_view.rowsSelected.connect(self.imageryRowsSelected)
@@ -897,62 +887,6 @@ class LabelClientDock(QDockWidget):
         layout.addWidget(self.imagery_clear_button)
         return group
 
-    def _build_planetscope_group(self, parent: QWidget) -> QWidget:
-        """The PlanetScope images people requested: a layer and a list of their own.
-
-        Apart from the purchased imagery, as on the server and in the web viewer. Fewer
-        buttons than that section has: a tick in the list does what its Hide and Show
-        selected images do, and there is one rendering.
-        """
-        group = _collapsible("PlanetScope · 3 m", parent, collapsed=True)
-        layout = QVBoxLayout(group)
-
-        hint = QLabel(
-            "The PlanetScope images requested in the web viewer: about 3 m to a pixel, "
-            "one small square each. They are drawn in a layer of their own, which starts "
-            "over the purchased imagery. Newer images draw on top; an image wholly under "
-            "newer ones starts off. Tick images on or off under Images in view to step "
-            "through the dates of a place. Images are requested in the web viewer.",
-            group,
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
-        self.planetscope_footprints_button = QPushButton("Show PlanetScope footprints", group)
-        self.planetscope_footprints_button.setToolTip(
-            "Add or refresh a layer outlining every PlanetScope image requested, with a "
-            "marker at each centre when zoomed far out. Click it again after a new "
-            "request is delivered."
-        )
-        self.planetscope_footprints_button.clicked.connect(self.planetscopeFootprintsRequested)
-        layout.addWidget(self.planetscope_footprints_button)
-
-        self.planetscope_layer_button = QPushButton("Add PlanetScope layer", group)
-        self.planetscope_layer_button.setToolTip(
-            "One layer drawing every PlanetScope image you can access, newer images on "
-            "top, fetched tile by tile for the view. It is added over the purchased "
-            "imagery; untick it in the Layers panel to see what is under it."
-        )
-        self.planetscope_layer_button.clicked.connect(self.planetscopeLayerRequested)
-        layout.addWidget(self.planetscope_layer_button)
-
-        heading = QLabel("<b>Images in view</b>", group)
-        heading.setTextFormat(Qt.TextFormat.RichText)
-        layout.addWidget(heading)
-        self.planetscope_view = ImagesInView(group, PLANETSCOPE)
-        self.planetscope_list = self.planetscope_view.list
-        layout.addWidget(self.planetscope_view.label)
-        layout.addWidget(self.planetscope_list)
-
-        self.planetscope_reset_button = QPushButton("Reset to defaults", group)
-        self.planetscope_reset_button.setToolTip(
-            "Forget every PlanetScope image turned on or off and the order you dragged: "
-            "newest images on top again, and those wholly under newer ones off."
-        )
-        self.planetscope_reset_button.clicked.connect(self.planetscopeResetChoicesRequested)
-        layout.addWidget(self.planetscope_reset_button)
-        return group
-
     def imagery_asset(self) -> str:
         return str(self.imagery_asset_combo.currentData() or DEFAULT_ASSET)
 
@@ -961,27 +895,19 @@ class LabelClientDock(QDockWidget):
 
     # --- images in view -------------------------------------------------------
 
-    def images_in_view(self, catalogue: str = PURCHASED.key) -> ImagesInView:
-        """The Images in view list of one catalogue (:attr:`Catalogue.key`)."""
-        return self.planetscope_view if catalogue == PLANETSCOPE.key else self.imagery_view
+    def set_imagery_rows(self, rows: Sequence[ImageRow], note: str) -> None:
+        """Draw the rows of the Images in view list, top first."""
+        self.imagery_view.set_rows(rows, note)
 
-    def set_imagery_rows(
-        self, rows: Sequence[ImageRow], note: str, catalogue: str = PURCHASED.key
-    ) -> None:
-        """Draw the rows of one catalogue's Images in view list, top first."""
-        self.images_in_view(catalogue).set_rows(rows, note)
+    def imagery_row_ids(self) -> list[str]:
+        return self.imagery_view.row_ids()
 
-    def imagery_row_ids(self, catalogue: str = PURCHASED.key) -> list[str]:
-        return self.images_in_view(catalogue).row_ids()
+    def selected_imagery_rows(self) -> list[str]:
+        return self.imagery_view.selected_rows()
 
-    def selected_imagery_rows(self, catalogue: str = PURCHASED.key) -> list[str]:
-        return self.images_in_view(catalogue).selected_rows()
-
-    def select_imagery_rows(
-        self, capture_ids: Iterable[str], catalogue: str = PURCHASED.key
-    ) -> None:
+    def select_imagery_rows(self, capture_ids: Iterable[str]) -> None:
         """Select these rows, as the footprints selected on the map; reported to nobody."""
-        self.images_in_view(catalogue).select_rows(capture_ids)
+        self.imagery_view.select_rows(capture_ids)
 
     def _build_reference_group(self, parent: QWidget) -> QWidget:
         group = _collapsible("Advanced reference layers", parent, collapsed=True)
@@ -1242,10 +1168,6 @@ class LabelClientDock(QDockWidget):
             self.imagery_show_all_button,
             self.imagery_reset_button,
             self.imagery_list,
-            self.planetscope_footprints_button,
-            self.planetscope_layer_button,
-            self.planetscope_reset_button,
-            self.planetscope_list,
         ):
             widget.setEnabled(available)
         self.imagery_clear_button.setEnabled(not self._busy)

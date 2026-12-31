@@ -551,64 +551,45 @@ def test_tile_paths_name_a_rendering_a_generation_and_a_real_tile():
         assert rules.parse_tile_path(path) is None
 
 
-def test_each_catalogue_has_tile_addresses_of_its_own():
-    template = rules.mosaic_url(51234, "tok", "visual", 7, rules.PLANETSCOPE)
-    assert template.endswith("/cvi-imagery/mosaic-planetscope/visual/g7/{z}/{x}/{y}.png")
-    token, tile = rules.parse_tile_path(
-        "/tok/cvi-imagery/mosaic-planetscope/visual/g3/12/3285/1540.png"
-    )
-    assert token == "tok"
-    assert tile == rules.TileRef("visual", 3, 12, 3285, 1540, rules.PLANETSCOPE.key)
-    # The purchased imagery's addresses are as they always were, and name it.
-    _token, purchased = rules.parse_tile_path("/tok/cvi-imagery/mosaic/visual/g3/12/3285/1540.png")
-    assert purchased.catalogue == rules.PURCHASED.key and purchased != tile
-    # Tiles of a catalogue this plugin does not know are nobody's.
+def test_both_catalogues_are_drawn_from_one_tile_address():
+    """One combined layer for every image: no tile address names a catalogue, and the
+    one version 0.6.0 gave the PlanetScope images' own layer is nobody's any more."""
+    template = rules.mosaic_url(51234, "tok", "visual", 7)
+    assert template.endswith("/cvi-imagery/mosaic/visual/g7/{z}/{x}/{y}.png")
     for path in (
+        "/tok/cvi-imagery/mosaic-planetscope/visual/g3/12/3285/1540.png",
         "/tok/cvi-imagery/mosaic-other/visual/g3/12/3285/1540.png",
         "/tok/cvi-imagery/mosaicplanetscope/visual/g3/12/3285/1540.png",
         "/tok/cvi-imagery/mosaic-/visual/g3/12/3285/1540.png",
     ):
         assert rules.parse_tile_path(path) is None
-    # Saved with a project and opened in another session like any streamed source.
-    xyz = "type=xyz&url=" + template.replace("{", "%7B").replace("}", "%7D") + "&zmin=10"
-    saved = rules.portable(xyz)
-    assert "tok" not in saved and ":51234" not in saved
-    assert rules.rebase(saved, 40000, "live").startswith(
-        "type=xyz&url=http://127.0.0.1:40000/live/cvi-imagery/mosaic-planetscope/visual/g7/"
-    )
 
 
-def test_the_catalogues_share_no_name_a_project_keeps():
-    """A layer or a choice of one catalogue is never taken for the other's."""
+def test_the_two_catalogues_are_told_apart_only_by_what_lists_an_image():
     assert rules.CATALOGUES == (rules.PURCHASED, rules.PLANETSCOPE)
-    for name in (
-        "key",
-        "path_setting",
-        "tiles",
-        "mosaic_property",
-        "footprints_property",
-        "hidden_key",
-        "shown_key",
-        "order_key",
-        "layer_title",
-        "footprints_name",
-        "colour",
-    ):
+    for name in ("key", "path_setting", "label", "colour"):
         values = [getattr(catalogue, name) for catalogue in rules.CATALOGUES]
         assert len(set(values)) == len(values), name
-    assert rules.MOSAIC_PROPERTIES == ("cvi/imagery_mosaic", "cvi/planetscope_mosaic")
-    # What projects saved by earlier versions hold is what the purchased imagery keeps.
-    assert rules.PURCHASED.mosaic_property == rules.MOSAIC_PROPERTY
-    assert rules.PURCHASED.footprints_property == "cvi/imagery_footprints"
-    assert (
-        rules.PURCHASED.hidden_key,
-        rules.PURCHASED.shown_key,
-        rules.PURCHASED.order_key,
-    ) == ("imagery_hidden", "imagery_shown", "imagery_order")
-    assert rules.PURCHASED.mosaic_name("visual") == "CVI imagery · Visual"
-    assert rules.PURCHASED.mosaic_name("nir") == "CVI imagery · NIR"
-    assert rules.PLANETSCOPE.mosaic_name("visual") == "CVI PlanetScope · Visual"
-    assert rules.PLANETSCOPE.assets == ("visual",)
+    # Only the PlanetScope images are off until ticked.
+    assert [catalogue.starts_off for catalogue in rules.CATALOGUES] == [False, True]
+    # One layer, one footprints layer and one set of choices, under the names projects
+    # saved by every earlier version hold for the purchased imagery.
+    assert rules.MOSAIC_PROPERTY == "cvi/imagery_mosaic"
+    assert rules.FOOTPRINTS_PROPERTY == "cvi/imagery_footprints"
+    assert (rules.HIDDEN_KEY, rules.SHOWN_KEY, rules.ORDER_KEY) == (
+        "imagery_hidden",
+        "imagery_shown",
+        "imagery_order",
+    )
+    assert rules.mosaic_name("visual") == "CVI imagery · Visual"
+    assert rules.mosaic_name("nir") == "CVI imagery · NIR"
+    # What version 0.6.0 marked the PlanetScope images' own layers and choices with.
+    assert rules.LEGACY_LAYER_PROPERTIES == ("cvi/planetscope_mosaic", "cvi/planetscope_footprints")
+    assert rules.LEGACY_CHOICE_KEYS == (
+        "planetscope_hidden",
+        "planetscope_shown",
+        "planetscope_order",
+    )
 
 
 def test_tile_bounds_match_the_web_mercator_grid():
