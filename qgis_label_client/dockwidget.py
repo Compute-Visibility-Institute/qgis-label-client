@@ -66,7 +66,7 @@ from .core.imagerysource import ASSET_LABELS, DEFAULT_ASSET, STREAM_LIMIT
 from .core.imagetone import Adjustments
 from .core.registry import ClassRegistry
 from .core.tracks import Track, resolve
-from .imageryadjust import ADJUST_TITLE, ImageAdjustments, OpacitySlider
+from .imageryadjust import ADJUST_TITLE, ImageAdjustments
 from .settings import PLACEHOLDER_API_URL
 
 #: Item data role carrying a collection id on a list row.
@@ -872,14 +872,12 @@ class LabelClientDock(QDockWidget):
         self.image_adjustments = ImageAdjustments(adjustments)
         self.image_adjustments.changed.connect(self.imageryAdjusted)
         self.image_adjustments.originalHeld.connect(self.imageryOriginalHeld)
+        self.image_adjustments.opacity.changed.connect(self.imageryOpacityChanged)
         layout.addWidget(adjustments)
 
         heading = QLabel("<b>Images in view</b>", group)
         heading.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(heading)
-        self.imagery_opacity = OpacitySlider(group)
-        self.imagery_opacity.changed.connect(self.imageryOpacityChanged)
-        layout.addWidget(self.imagery_opacity)
         self.imagery_view = ImagesInView(group)
         self.imagery_view.imageToggled.connect(self.imageryImageToggled)
         self.imagery_view.orderChanged.connect(self.imageryOrderChanged)
@@ -915,7 +913,7 @@ class LabelClientDock(QDockWidget):
 
     def set_imagery_opacity(self, opacity: float | None) -> None:
         """Set the opacity slider, reporting nothing. ``None`` with no imagery layer."""
-        self.imagery_opacity.show_opacity(opacity)
+        self.image_adjustments.show_opacity(opacity)
 
     # --- images in view -------------------------------------------------------
 

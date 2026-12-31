@@ -71,11 +71,14 @@ def slider_text(slider: str, position: float) -> str:
     return f"+{value}" if value > 0 else str(value).replace("-", "\N{MINUS SIGN}")
 
 
-def summary(adjustments: Adjustments) -> str:
-    """What the folded heading says is on."""
+def summary(adjustments: Adjustments, opacity: float = 1.0) -> str:
+    """What the folded heading says is on, and the layer's opacity unless it is full."""
     if adjustments.auto:
-        return "Auto, adjusted" if adjustments.moved else "Auto"
-    return "Adjusted" if adjustments.moved else "As delivered"
+        said = "Auto, adjusted" if adjustments.moved else "Auto"
+    else:
+        said = "Adjusted" if adjustments.moved else "As delivered"
+    percent = round(opacity * 100)
+    return said if percent == 100 else f"{said}, {percent}% opacity"
 
 
 def read_adjustments(saved: str) -> Adjustments:

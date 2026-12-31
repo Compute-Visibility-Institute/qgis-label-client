@@ -557,7 +557,8 @@ and listed in one list; what differs for a PlanetScope image is under
 - **Image adjustments**, folded above Images in view, changes how bright and colourful
   every image in the imagery layer is drawn, PlanetScope's included. The controls and what
   they do to a pixel are the web viewer's, so the same settings draw the same picture; its
-  heading says what is on (*Auto*, *Auto, adjusted*, *Adjusted* or *As delivered*).
+  heading says what is on (*Auto*, *Auto, adjusted*, *Adjusted* or *As delivered*), and the
+  opacity when it is not 100%.
   - **Auto balance**, on until switched off, finds each image's darks and lights from a
     small copy of the whole image, spreads them over the range and lifts the middle, with
     one curve for all three colours so greys stay grey. The brightest roofs keep their
@@ -575,13 +576,14 @@ and listed in one list; what differs for a PlanetScope image is under
     (`image_adjustments`), and is not shared with the web viewer's. It changes neither the
     files nor an image opened as a layer of its own, which has QGIS's own styling. What
     QGIS prints or exports from the map has it, like everything else on the map.
-- **Opacity**, above the list, fades the imagery layer so that the background shows
-  through. It is the layer's own opacity in QGIS: set in either place it changes in the
-  other, and it is saved with the project. It is set for the Visual and the NIR layer
-  alike, and shows the Visual one's if they differ. The images under other images do not
-  show through, as they do in the web viewer: the layer is one picture of them all. At 0%
-  the layer counts as switched off for the date of a new label: that comes from the next
-  dated image under it, if any. So does any image layer whose opacity in QGIS is 0%.
+  - **Opacity**, under the buttons, fades the imagery layer so that the background shows
+    through. It is no part of the setting above but the layer's own opacity in QGIS: set
+    in either place it changes in the other, it is saved with the project, and the two
+    buttons leave it as it is. It is set for the Visual and the NIR layer alike, and shows
+    the Visual one's if they differ. The images under other images do not show through, as
+    they do in the web viewer: the layer is one picture of them all. At 0% the layer counts
+    as switched off for the date of a new label: that comes from the next dated image under
+    it, if any. So does any image layer whose opacity in QGIS is 0%.
 - **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
   none selected, the newest purchased images in view (up to six) -- as separate layers
   with their raw bands, for band combinations and stretches, the newest on top. Labels
@@ -1044,7 +1046,7 @@ qgis_label_client/
 ├── client.py        the backend calls (worker-thread safe)
 ├── layers.py        OAPIF layer creation and registry-driven configuration
 ├── imagery.py       raster source re-pointing
-├── imageryadjust.py the panel's Image adjustments section and opacity slider
+├── imageryadjust.py the panel's Image adjustments section, with the opacity slider
 ├── imagerystream.py streamed imagery: proxy lifecycle, a stack per catalogue, layers
 ├── imagerycover.py  which images newer images cover, with GEOS
 ├── imagerymosaic.py one tile of the combined imagery layer, drawn with GDAL
