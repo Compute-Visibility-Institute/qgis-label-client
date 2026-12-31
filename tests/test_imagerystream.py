@@ -5,6 +5,7 @@ Runs against the QGIS stubs. The API is replaced by a function; nothing touches 
 
 from __future__ import annotations
 
+import time
 import zipfile
 from types import SimpleNamespace
 from typing import ClassVar
@@ -2757,27 +2758,63 @@ def test_an_image_whose_balance_cannot_be_read_is_drawn_and_tried_again(combined
     monkeypatch.setattr(
         imagerystream, "QTimer", SimpleNamespace(singleShot=lambda ms, run: later.append((ms, run)))
     )
+    said: list[str] = []
     streaming._relay = SimpleNamespace(
-        unbalanced=SimpleNamespace(emit=stack._on_unbalanced),
+        unbalanced=SimpleNamespace(emit=lambda: said.append("unbalanced")),
+        balanced=SimpleNamespace(emit=lambda: said.append("balanced")),
         undrawn=SimpleNamespace(emit=lambda *_args: None),
         drawn=SimpleNamespace(emit=lambda *_args: None),
     )
     picture = combined.small.pop()
     assert streaming._render_tile(_centre_tile(streaming)) == b"PNG"
     assert combined.tones == {COVER.capture_id: None}
+    _until(lambda: said == ["unbalanced"])
+    stack._on_unbalanced()
+    stack._on_unbalanced()  # another image: one retry does for both
     ((delay, retry),) = later
     assert delay == imagerystream._BALANCE_RETRY_MS
-    combined.small.append(picture)
+    later.clear()
     generation = stack._generation
+    # Tried again and still unreadable, the layer is not drawn again for nothing.
     retry()
-    # Drawn again as a whole, from what was read, with the balance it now has.
+    _until(lambda: said == ["unbalanced"] * 2)
+    assert stack._generation == generation
+    combined.small.append(picture)
+    retry()
+    _until(lambda: said[2:] == ["balanced"])
+    stack._on_balanced()
+    stack._on_balanced()
+    ((delay, draw),) = later
+    assert delay == imagerystream._BALANCE_FOUND_MS and stack._generation == generation
+    draw()
+    # Drawn again as a whole, once, from what was read, with the balance it now has.
     assert stack._generation == generation + 1
     streaming._render_tile(_centre_tile(streaming))
     assert combined.tones[COVER.capture_id] is not None
     assert combined.read == [COVER.capture_id]
-    # Nothing is left to try.
-    stack._retry_balances()
-    assert stack._generation == generation + 1
+    # Found while Auto is off, it is there for when Auto is switched on: nothing to draw.
+    stack.set_adjustments(imagetone.AS_DELIVERED)
+    generation = stack._generation
+    stack._draw_balanced()
+    assert stack._generation == generation
+
+
+def test_a_tile_is_drawn_without_the_balances_that_hang(combined, monkeypatch):
+    """However many of its images hang, it waits once: QGIS leaves a late tile blank."""
+    streaming, stack = combined.streaming, combined.streaming.stack
+    waits: list[float] = []
+
+    def get(_key, _read, wait):
+        waits.append(wait)
+        combined.clock.now += 7
+        return None
+
+    monkeypatch.setattr(stack._balances, "get", get)
+    # Both images are drawn in the tile once nothing covers the older.
+    stack.set_image_shown(COVERED.capture_id, True)
+    assert streaming._render_tile(_centre_tile(streaming)) == b"PNG"
+    assert waits == [imagerystream._BALANCE_WAIT_S, imagerystream._BALANCE_WAIT_S - 7]
+    assert combined.tones == {COVERED.capture_id: None, COVER.capture_id: None}
 
 
 def test_another_account_is_shown_nothing_kept_from_the_last(combined):
@@ -2786,7 +2823,7 @@ def test_another_account_is_shown_nothing_kept_from_the_last(combined):
     kept = streaming.stack._pictures
     streaming.stack._forget_account()
     assert streaming.stack._pictures is not kept
-    assert streaming.stack._balances._found == {}
+    assert streaming.stack._balances._images == {}
 
 
 def test_the_opacity_slider_is_the_layers_own_opacity(combined, monkeypatch):
@@ -2797,7 +2834,6 @@ def test_the_opacity_slider_is_the_layers_own_opacity(combined, monkeypatch):
     monkeypatch.setattr(stack, "mosaic_layers", lambda project=None: layers)
     dirty: list[bool] = []
     combined.project.setDirty = dirty.append
-    combined.project.mapLayers = lambda: {layer.id(): layer for layer in layers}
     stack._watch_opacity(layers)
     assert shown == [0.9]
     shown.clear()
@@ -2812,12 +2848,27 @@ def test_the_opacity_slider_is_the_layers_own_opacity(combined, monkeypatch):
     # Watched once however often it is asked, and not after the plugin has gone.
     stack._watch_opacity(layers)
     assert len(layers[1].styleChanged.slots) == 1
+    # A project opened again: other layers, with the ids of those that went.
+    combined.streaming._layers_removed([layer.id() for layer in layers])
+    layers[:] = [_FadingLayer("nir", 0.4), _FadingLayer("visual", 0.9)]
+    stack._watch_opacity(layers)
+    layers[1].value = 0.2
+    layers[1].styleChanged.emit()
+    assert shown[-2:] == [0.9, 0.2]
     stack._unwatch_opacity()
     assert layers[1].styleChanged.slots == []
     shown.clear()
     layers.clear()
     stack.refresh_opacity()
     assert shown == [None]
+
+
+def _until(happened) -> None:
+    """Wait for something another thread does."""
+    ends = time.monotonic() + 5
+    while not happened():
+        assert time.monotonic() < ends, "it did not happen"
+        time.sleep(0.005)
 
 
 class _FadingLayer:

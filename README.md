@@ -562,8 +562,9 @@ and listed in one list; what differs for a PlanetScope image is under
     small copy of the whole image, spreads them over the range and lifts the middle, with
     one curve for all three colours so greys stay grey. The brightest roofs keep their
     detail, and an image that arrives well balanced changes little. An image whose small
-    copy cannot be read is drawn without the balance and tried again every half minute, up
-    to five times. With Auto on, do not compare how bright a place is between two dates:
+    copy cannot be read, or not within ten seconds, is drawn without the balance, and again
+    with it once it is found. A read that fails is tried again half a minute later, up to
+    five times. With Auto on, do not compare how bright a place is between two dates:
     each image is balanced by its own pixels.
   - **Brightness, Contrast, Saturation and Gamma** work on top of it. The first three run
     from -100 to +100, and gamma from 0.33 to 3.00. The layer is drawn again when a slider
@@ -578,7 +579,9 @@ and listed in one list; what differs for a PlanetScope image is under
   through. It is the layer's own opacity in QGIS: set in either place it changes in the
   other, and it is saved with the project. It is set for the Visual and the NIR layer
   alike, and shows the Visual one's if they differ. The images under other images do not
-  show through, as they do in the web viewer: the layer is one picture of them all.
+  show through, as they do in the web viewer: the layer is one picture of them all. At 0%
+  the layer counts as switched off for the date of a new label: that comes from the next
+  dated image under it, if any. So does any image layer whose opacity in QGIS is 0%.
 - **Add imagery layer** with *Analysis (4-band)* opens the selected footprints -- or, with
   none selected, the newest purchased images in view (up to six) -- as separate layers
   with their raw bands, for band combinations and stretches, the newest on top. Labels

@@ -175,9 +175,18 @@ VIEW_LIST_DELAY_MS = 400
 #: slider being dragged draws it where the drag pauses rather than at every step.
 ADJUST_DELAY_MS = 200
 
+#: Seconds a tile waits, for all its images together, for the balance Auto draws them with.
+#: Then it is drawn without. Far below QGIS's network timeout (a minute, unless somebody
+#: set another), after which the tile would be blank.
+_BALANCE_WAIT_S = 10.0
+
 #: Wait before the images Auto balance has no balance for, because their small copy could
-#: not be read, are asked for again (:data:`~.core.imagetone.BALANCE_TRIES` times).
+#: not be read, are read again (:data:`~.core.imagetone.BALANCE_TRIES` times).
 _BALANCE_RETRY_MS = 30_000
+
+#: Wait before the layer is drawn again with a balance found after its image was drawn
+#: without, so that it is drawn once for the images found at about the same time.
+_BALANCE_FOUND_MS = 500
 
 #: Bytes of images kept as read for the tiles of the combined layer, 256 KB for each image
 #: in each tile, so that an adjustment is drawn without GDAL reading anything again. About
@@ -475,17 +484,21 @@ class _Relay(QObject):
     drawn = pyqtSignal(str, float)
     #: An image is drawn without Auto's balance, which could not be read.
     unbalanced = pyqtSignal()
+    #: Auto's balance was found of an image that is drawn without it.
+    balanced = pyqtSignal()
 
-    def __init__(self, callback, undrawn=None, drawn=None, unbalanced=None) -> None:
+    def __init__(self, callback, undrawn=None, drawn=None, unbalanced=None, balanced=None) -> None:
         super().__init__()
         self._callback = callback
         self._undrawn = undrawn
         self._drawn = drawn
         self._unbalanced = unbalanced
+        self._balanced = balanced
         self.problem.connect(self._deliver)
         self.undrawn.connect(self._deliver_undrawn)
         self.drawn.connect(self._deliver_drawn)
         self.unbalanced.connect(self._deliver_unbalanced)
+        self.balanced.connect(self._deliver_balanced)
 
     @pyqtSlot(str, str, int, str)
     def _deliver(self, capture_id: str, asset: str, status: int, message: str) -> None:
@@ -505,6 +518,11 @@ class _Relay(QObject):
     def _deliver_unbalanced(self) -> None:
         if self._unbalanced is not None:
             self._unbalanced()
+
+    @pyqtSlot()
+    def _deliver_balanced(self) -> None:
+        if self._balanced is not None:
+            self._balanced()
 
 
 @dataclass(frozen=True)
@@ -774,7 +792,11 @@ class ImageryStreaming:
 
     def install(self) -> None:
         self._relay = _Relay(
-            self._on_problem, self._on_undrawn, self._on_drawn, self.stack._on_unbalanced
+            self._on_problem,
+            self._on_undrawn,
+            self._on_drawn,
+            self.stack._on_unbalanced,
+            self.stack._on_balanced,
         )
         teardown = self.plugin.teardown
         reader = QgsPathResolver.setPathPreprocessor(self._read_source)
@@ -1949,11 +1971,11 @@ class ImageryStreaming:
         if self._view_timer is not None and not self.closed:
             self._view_timer.start()
 
-    def _layers_removed(self, _layer_ids) -> None:
+    def _layers_removed(self, layer_ids) -> None:
         """Layers left the project, a combined layer perhaps: list the images again, once
         for all that go together."""
         self._view_changed()
-        self.stack.refresh_opacity()
+        self.stack._opacity_layers_removed(layer_ids)
 
     def _view_centre(self) -> tuple[float, float] | None:
         try:
@@ -2073,8 +2095,11 @@ class ImageryStack:
         #: so that a tile still being drawn puts what it read where nothing looks for it.
         self._pictures = rules.TileMemory(_PICTURE_BYTES)
         #: Auto's balance of each image.
-        self._balances = imagetone.Balances(self._unbalanced_from_thread)
+        self._balances = imagetone.Balances(
+            self._unbalanced_from_thread, self._balanced_from_thread
+        )
         self._balance_retry_set = False
+        self._balance_draw_set = False
         #: The image adjustments somebody set, whether they are held off to see the images
         #: as delivered, and those the layer is drawn with now. Swapped whole; the proxy's
         #: threads read the last.
@@ -2641,12 +2666,19 @@ class ImageryStack:
             failed: list[int] = []
             read: list[int] = []
 
+            wait_until: float | None = None
+
             def tone(position: int) -> imagetone.Tone | None:
+                nonlocal wait_until
                 balance = None
                 if adjustments.auto:
+                    now = self.streaming._clock()
+                    if wait_until is None:
+                        wait_until = now + _BALANCE_WAIT_S
                     balance = self._balances.get(
                         (plan.records[position].capture_id, tile.asset),
                         lambda: imagerymosaic.whole(sources[position]),
+                        wait_until - now,
                     )
                 return imagetone.tone_of(balance, adjustments)
 
@@ -2728,6 +2760,11 @@ class ImageryStack:
         if relay is not None:
             relay.unbalanced.emit()
 
+    def _balanced_from_thread(self) -> None:
+        relay = self.streaming._relay
+        if relay is not None:
+            relay.balanced.emit()
+
     def _on_unbalanced(self) -> None:
         """An image is drawn without Auto's balance because its small copy could not be
         read: have that tried again in a while. Main thread."""
@@ -2738,7 +2775,20 @@ class ImageryStack:
 
     def _retry_balances(self) -> None:
         self._balance_retry_set = False
-        if not self.closed and self._drawn_with.auto and self._balances.retry():
+        if not self.closed and self._drawn_with.auto:
+            self._balances.retry()
+
+    def _on_balanced(self) -> None:
+        """An image drawn without Auto's balance now has one: have the layer drawn again
+        with it. Main thread."""
+        if self.closed or self._balance_draw_set:
+            return
+        self._balance_draw_set = True
+        QTimer.singleShot(_BALANCE_FOUND_MS, self._draw_balanced)
+
+    def _draw_balanced(self) -> None:
+        self._balance_draw_set = False
+        if not self.closed and self._drawn_with.auto:
             self._recolour()
 
     # --- opacity --------------------------------------------------------------------------
@@ -2776,7 +2826,12 @@ class ImageryStack:
             if _mosaic_asset(layer) and layer.id() not in self._opacity_watched:
                 self._opacity_watched.add(layer.id())
                 layer.styleChanged.connect(self.refresh_opacity)
-        self._opacity_watched.intersection_update(QgsProject.instance().mapLayers())
+        self.refresh_opacity()
+
+    def _opacity_layers_removed(self, layer_ids: Iterable[str]) -> None:
+        """The connections went with the layers. A project opened again brings back the same
+        ids on new layers, which must be watched anew."""
+        self._opacity_watched.difference_update(layer_ids)
         self.refresh_opacity()
 
     def _unwatch_opacity(self) -> None:

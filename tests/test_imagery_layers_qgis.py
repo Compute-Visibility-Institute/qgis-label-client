@@ -315,3 +315,121 @@ def test_adjustments_and_opacity_change_the_map_without_reading_the_image_again(
     finally:
         imagery.project.layersAdded.disconnect(stack._watch_opacity)
         proxy.close()
+
+
+def _combined_layer(name: str = "CVI imagery · Visual"):
+    """A combined layer as a project holds it; nothing is listening where it points."""
+    from qgis.core import QgsRasterLayer
+
+    from qgis_label_client.core import imagerysource as rules
+
+    layer = QgsRasterLayer(
+        "type=xyz&url=http://127.0.0.1:9/tok/cvi-imagery/mosaic/visual/g1/"
+        "%7Bz%7D/%7Bx%7D/%7By%7D.png&zmin=10&zmax=20",
+        name,
+        "wms",
+    )
+    layer.setCustomProperty(rules.MOSAIC_PROPERTY, "visual")
+    return layer
+
+
+def test_the_opacity_slider_follows_the_layer_of_a_project_opened_again(imagery, tmp_path):
+    """QGIS brings the same layer ids back, on new layers."""
+    project, stack = imagery.project, imagery.stack
+    shown: list = []
+    imagery.streaming.plugin.dock = SimpleNamespace(set_imagery_opacity=shown.append)
+    project.layersAdded.connect(stack._watch_opacity)
+    project.layersRemoved.connect(imagery.streaming._layers_removed)
+    try:
+        project.addMapLayer(_combined_layer())
+        (layer,) = stack.mosaic_layers()
+        layer_id = layer.id()
+        layer.setOpacity(0.8)
+        assert shown[-1] == 0.8
+        path = str(tmp_path / "again.qgs")
+        assert project.write(path)
+        for opacity in (0.6, 0.3):
+            assert project.read(path)
+            (layer,) = stack.mosaic_layers()
+            assert layer.id() == layer_id and shown[-1] == 0.8
+            layer.setOpacity(opacity)
+            assert shown[-1] == opacity
+        stack._unwatch_opacity()
+    finally:
+        project.layersAdded.disconnect(stack._watch_opacity)
+        project.layersRemoved.disconnect(imagery.streaming._layers_removed)
+
+
+def test_an_imagery_layer_faded_to_nothing_dates_no_label(imagery, monkeypatch):
+    from datetime import datetime, timezone
+
+    from qgis.core import QgsRasterLayer
+
+    from qgis_label_client import validtime
+    from qgis_label_client.core.validtime import CaptureRef
+
+    taken = datetime(2026, 4, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        validtime,
+        "_mosaic_resolver",
+        lambda layer: CaptureRef(
+            layer_id=layer.id(), layer_name=layer.name(), captured_at=taken, capture_id="image"
+        ),
+    )
+    layer = _combined_layer()
+    imagery.project.addMapLayer(layer)
+    # One that cannot be opened has an opacity too, and is no reason to fail.
+    imagery.project.addMapLayer(QgsRasterLayer("/nowhere.tif", "Broken"))
+    assert validtime.current_stack().top_dated().captured_at == taken
+    imagery.stack.set_opacity(0.0)
+    assert validtime.current_stack().top_dated() is None
+    imagery.stack.set_opacity(0.05)
+    assert validtime.current_stack().top_dated().captured_at == taken
+
+
+def test_a_map_is_drawn_while_the_read_for_auto_hangs_and_again_once_it_is_through(
+    imagery, monkeypatch
+):
+    """The whole way: the tiles do not wait for it, and the signal from the thread that
+    reads has the layer drawn again."""
+    import threading
+    import time
+
+    from qgis.PyQt.QtCore import QCoreApplication
+
+    from qgis_label_client import imagerystream
+    from qgis_label_client.core.imageryproxy import ImageryProxy
+
+    streaming, stack = imagery.streaming, imagery.stack
+    box = BOUGHT.bounds
+    files = _Files({BOUGHT.capture_id: _flat_image((40, 60, 80), box)})
+    proxy = ImageryProxy(files, tiles=streaming._render_tile)
+    streaming._service, streaming._proxy = files, proxy
+    streaming._cache_store = SimpleNamespace()
+    streaming._relay = imagerystream._Relay(
+        lambda *_args: None, unbalanced=stack._on_unbalanced, balanced=stack._on_balanced
+    )
+    go_on = threading.Event()
+    whole = imagerystream.imagerymosaic.whole
+
+    def hangs(source):
+        assert go_on.wait(30)
+        return whole(source)
+
+    monkeypatch.setattr(imagerystream.imagerymosaic, "whole", hangs)
+    monkeypatch.setattr(imagerystream, "_BALANCE_WAIT_S", 0.2)
+    try:
+        stack._add_mosaic_layer("visual")
+        (layer,) = stack.mosaic_layers()
+        assert _on_the_map(layer, box) == (40, 60, 80)
+        generation = stack._generation
+        go_on.set()
+        ends = time.monotonic() + 10
+        while stack._generation == generation:
+            assert time.monotonic() < ends, "the layer was not drawn again"
+            QCoreApplication.processEvents()
+            time.sleep(0.01)
+        assert min(_on_the_map(layer, box)) > 40
+    finally:
+        go_on.set()
+        proxy.close()

@@ -20,7 +20,7 @@ most recent entries into `metadata.txt` at release time.
   - The layer is drawn again when a slider pauses, without downloading the images again.
   - The setting is kept in your QGIS profile, for every project.
 - **Opacity** slider over **Images in view**: the imagery layer's own opacity in QGIS, saved
-  with the project.
+  with the project. An image layer at 0% no longer gives a new label its valid-from date.
 
 ### Changed
 

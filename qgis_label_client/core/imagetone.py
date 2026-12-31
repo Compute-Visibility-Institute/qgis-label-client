@@ -21,8 +21,7 @@ import json
 import math
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from itertools import compress
 
@@ -282,82 +281,127 @@ def _saturated_slowly(colour: bytes, saturation: float) -> bytes:
 
 # --- each image's balance, kept -----------------------------------------------------------
 
-#: How many times an image whose small copy could not be read is asked for again by itself.
-#: After that it stays without a balance until something else has every image read anew.
+#: How many times an image whose small copy could not be read is read again by itself. After
+#: that it stays without a balance until something else has every image read anew.
 BALANCE_TRIES = 5
 
 
-class Balances:
-    """Auto's balance of each image, read once, by the tile that needs it first.
+@dataclass(eq=False)
+class _Judged:
+    """One image: its balance, or how far the reading of it has come."""
 
-    The other tiles that need it meanwhile wait for that one. An image whose small copy
-    cannot be read is drawn without a balance: in all its tiles alike, so that none stands
-    out from the next, and without each of them trying again, since the server may be away.
-    ``on_unread`` is then told, on the reading thread, for :meth:`retry` to be called later.
+    read: Callable[[], bytes | None]
+    balance: Balance | None = None
+    #: Whether a thread is reading it now.
+    reading: bool = True
+    #: Set when the first read ends, either way.
+    answered: threading.Event = field(default_factory=threading.Event)
+    #: Whether its tiles are drawn without a balance until a read of it succeeds.
+    without: bool = False
+    failures: int = 0
+
+
+class Balances:
+    """Auto's balance of each image, read once, on a thread of its own.
+
+    The tiles that need it wait for it, but only so long: a read that hangs takes minutes to
+    give up, and QGIS gives up a tile sooner and leaves it blank. An image that is not read
+    by then, or cannot be read, is drawn without a balance: in all its tiles alike, so that
+    none stands out from the next, and without any of them waiting for it again.
+
+    ``on_unread`` is told when a read fails, for :meth:`retry` to be called later, and
+    ``on_found`` when an image drawn without its balance now has one, for the tiles to be
+    drawn again. Both on the reading thread.
 
     Keys are ``(capture id, rendering)``. Any thread.
     """
 
-    def __init__(self, on_unread: Callable[[], None]) -> None:
+    def __init__(self, on_unread: Callable[[], None], on_found: Callable[[], None]) -> None:
         self._on_unread = on_unread
+        self._on_found = on_found
         self._lock = threading.Lock()
-        self._found: dict[tuple[str, str], Future[Balance | None]] = {}
-        #: The images drawn without one because it could not be read, and how often it was
-        #: tried.
-        self._unread: dict[tuple[str, str], int] = {}
+        self._images: dict[tuple[str, str], _Judged] = {}
 
-    def get(self, key: tuple[str, str], read: Callable[[], bytes | None]) -> Balance | None:
-        """The balance of an image, or ``None`` when it has none. ``read`` gives a small copy
-        of the whole image, or ``None`` when it cannot be read."""
+    def get(
+        self, key: tuple[str, str], read: Callable[[], bytes | None], wait: float
+    ) -> Balance | None:
+        """The balance of an image, or ``None`` when it has none, or none within ``wait``
+        seconds. ``read`` gives a small copy of the whole image, or ``None`` when it cannot
+        be read; it is kept, to be called again by :meth:`retry`."""
         with self._lock:
-            known = self._found.get(key)
-            if known is None:
-                asked = self._found[key] = Future()
-        if known is not None:
-            return known.result()
+            image = self._images.get(key)
+            asked = image is None
+            if image is None:
+                image = self._images[key] = _Judged(read)
+            elif image.without:
+                return None
+        if asked:
+            self._read(key, image)
+        if not image.answered.wait(max(0.0, wait)):
+            with self._lock:
+                # Unless it was answered at this very moment.
+                image.without = image.without or not image.answered.is_set()
+        return image.balance
+
+    def _read(self, key: tuple[str, str], image: _Judged) -> None:
+        threading.Thread(
+            target=self._judge, args=(key, image), name="cvi-imagery-balance", daemon=True
+        ).start()
+
+    def _judge(self, key: tuple[str, str], image: _Judged) -> None:
+        """Read an image and work its balance out. On a thread of its own."""
         balance: Balance | None = None
         try:
-            planes = read()
+            planes = image.read()
             if planes is not None:
                 balance = balance_of(planes)
         except Exception:  # noqa: BLE001 - the tiles waiting must be answered, whatever it was
             planes = None
         with self._lock:
             # Unless it was forgotten meanwhile: then this answers only those waiting.
-            current = self._found.get(key) is asked
-            if current and planes is None:
-                self._unread[key] = self._unread.get(key, 0) + 1
-            elif current:
-                self._unread.pop(key, None)
-        asked.set_result(balance)
-        if current and planes is None:
+            current = self._images.get(key) is image
+            drawn_without = image.without
+            image.balance, image.without, image.reading = balance, planes is None, False
+            if planes is None:
+                image.failures += 1
+            image.answered.set()
+        if not current:
+            return
+        if planes is None:
             self._on_unread()
-        return balance
+        elif drawn_without and balance is not None:
+            self._on_found()
 
-    def retry(self) -> bool:
-        """Have the images that could not be read asked for again by the next tile over them,
-        but for those tried :data:`BALANCE_TRIES` times over. Whether there are any."""
+    def retry(self) -> None:
+        """Read the images again that could not be read, but for those read again
+        :data:`BALANCE_TRIES` times already. Their tiles stay as they are meanwhile."""
         with self._lock:
-            again = [key for key, tries in self._unread.items() if tries <= BALANCE_TRIES]
-            for key in again:
-                self._found.pop(key, None)
-            return bool(again)
+            again = [
+                (key, image)
+                for key, image in self._images.items()
+                if image.without and not image.reading and image.failures <= BALANCE_TRIES
+            ]
+            for _key, image in again:
+                image.reading = True
+        for key, image in again:
+            self._read(key, image)
 
     def forget_unread(self) -> None:
-        """Have every image that could not be read asked for afresh."""
+        """Have every image that could not be read asked for afresh. One still being read is
+        left to that: another read beside it would only hang where it does."""
         with self._lock:
-            for key in self._unread:
-                self._found.pop(key, None)
-            self._unread.clear()
+            for key, image in list(self._images.items()):
+                if image.reading:
+                    image.failures = 0
+                elif image.without:
+                    del self._images[key]
 
     def forget(self, capture_id: str) -> None:
         """The image changed on the server: its balance is another."""
         with self._lock:
-            for kept in (self._found, self._unread):
-                for key in [key for key in kept if key[0] == capture_id]:
-                    del kept[key]
+            for key in [key for key in self._images if key[0] == capture_id]:
+                del self._images[key]
 
     def clear(self) -> None:
         with self._lock:
-            self._found.clear()
-            self._unread.clear()
+            self._images.clear()

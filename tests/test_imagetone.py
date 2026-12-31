@@ -7,6 +7,7 @@ The numbers in ``WEB`` were worked out by the web viewer's own code (labeling-pl
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import replace
 from itertools import pairwise
 
@@ -186,71 +187,156 @@ def test_the_section_and_its_sliders_say_what_is_set():
 KEY = ("image", "visual")
 
 
+#: Longer than any read here takes, and no time at all.
+LONG, NOT_AT_ALL = 5.0, 0.0
+
+
+class _Told:
+    """What the balances say of themselves, and a way to wait for it: they say it on the
+    thread that reads."""
+
+    def __init__(self) -> None:
+        self.said: list[str] = []
+        self._more = threading.Semaphore(0)
+
+    def say(self, word: str) -> None:
+        self.said.append(word)
+        self._more.release()
+
+    def next(self) -> str:
+        assert self._more.acquire(timeout=LONG), "nothing was said"
+        return self.said[-1]
+
+
 def _balances():
-    told: list[str] = []
-    return Balances(lambda: told.append("unread")), told
+    told = _Told()
+    return Balances(lambda: told.say("unread"), lambda: told.say("found")), told
+
+
+class _Slow:
+    """A read that hangs until it is let go, and what it then gives."""
+
+    def __init__(self, gives) -> None:
+        self.gives, self.reads = gives, 0
+        self.begun, self.go_on = threading.Event(), threading.Event()
+
+    def __call__(self):
+        self.reads += 1
+        self.begun.set()
+        assert self.go_on.wait(LONG)
+        return self.gives
 
 
 def test_an_image_is_read_once_however_many_tiles_need_it():
     balances, told = _balances()
-    reads: list[int] = []
-    begun, go_on = threading.Event(), threading.Event()
-
-    def read():
-        reads.append(1)
-        begun.set()
-        assert go_on.wait(5)
-        return DARK
-
+    read = _Slow(DARK)
     found: list = []
     threads = [
-        threading.Thread(target=lambda: found.append(balances.get(KEY, read))) for _ in range(4)
+        threading.Thread(target=lambda: found.append(balances.get(KEY, read, LONG)))
+        for _ in range(4)
     ]
-    threads[0].start()
-    assert begun.wait(5)
-    for thread in threads[1:]:
-        thread.start()
-    go_on.set()
     for thread in threads:
-        thread.join(5)
-    assert found == [balance_of(DARK)] * 4 and reads == [1] and told == []
+        thread.start()
+    assert read.begun.wait(LONG)
+    read.go_on.set()
+    for thread in threads:
+        thread.join(LONG)
+    # Nobody drew it without, so there is nothing to draw again.
+    assert found == [balance_of(DARK)] * 4 and read.reads == 1 and told.said == []
+
+
+def test_a_read_that_hangs_holds_no_tile_up_and_is_drawn_once_it_is_through():
+    balances, told = _balances()
+    read = _Slow(DARK)
+    assert balances.get(KEY, read, 0.01) is None
+    # The next tiles do not wait for it at all, however long they would have.
+    before = time.monotonic()
+    assert [balances.get(KEY, read, LONG) for _ in range(3)] == [None] * 3
+    # Nor is it read twice over because everything is asked for afresh, or tried again.
+    balances.forget_unread()
+    balances.retry()
+    assert balances.get(KEY, read, LONG) is None
+    assert time.monotonic() - before < LONG / 2
+    assert told.said == []
+    read.go_on.set()
+    assert told.next() == "found"
+    assert balances.get(KEY, read, NOT_AT_ALL) == balance_of(DARK)
+    assert read.reads == 1
+
+
+def test_a_read_that_hangs_and_then_fails_is_tried_again():
+    balances, told = _balances()
+    read = _Slow(None)
+    assert balances.get(KEY, read, NOT_AT_ALL) is None
+    read.go_on.set()
+    assert told.next() == "unread"
+    read.gives = DARK
+    balances.retry()
+    assert told.next() == "found"
+    assert balances.get(KEY, read, NOT_AT_ALL) == balance_of(DARK)
 
 
 @pytest.mark.parametrize("fails", ["none", "raises"])
-def test_an_image_that_cannot_be_read_goes_without_until_it_is_tried_again(fails):
+def test_an_image_that_cannot_be_read_goes_without_until_a_try_finds_it(fails):
+    balances, told = _balances()
+    reads: list[int] = []
+    away = True
+
+    def read():
+        reads.append(1)
+        if away and fails == "raises":
+            raise RuntimeError("the server is away")
+        return None if away else DARK
+
+    # In all its tiles alike: only the first asks.
+    assert [balances.get(KEY, read, LONG) for _ in range(3)] == [None] * 3
+    assert told.next() == "unread" and len(reads) == 1
+    away = False
+    balances.retry()
+    assert told.next() == "found"
+    assert balances.get(KEY, read, NOT_AT_ALL) == balance_of(DARK)
+    # Nothing is left to try.
+    balances.retry()
+    assert balances.get(KEY, read, LONG) == balance_of(DARK) and len(reads) == 2
+
+
+def test_an_image_that_stays_unreadable_is_given_up_until_all_are_asked_for_afresh():
     balances, told = _balances()
     reads: list[int] = []
 
     def read():
         reads.append(1)
-        if fails == "raises":
-            raise RuntimeError("the server is away")
 
-    # In all its tiles alike: only the first asks.
-    assert [balances.get(KEY, read) for _ in range(3)] == [None] * 3
-    assert len(reads) == 1 and told == ["unread"]
-    assert balances.retry() is True
-    assert balances.get(KEY, lambda: DARK) == balance_of(DARK)
-    assert balances.retry() is False
-
-
-def test_an_image_that_stays_unreadable_is_given_up_until_all_are_asked_for_afresh():
-    balances, _told = _balances()
-    tries = 0
-    balances.get(KEY, lambda: None)
-    while balances.retry():
-        tries += 1
-        balances.get(KEY, lambda: None)
-    assert tries == imagetone.BALANCE_TRIES
-    assert balances.get(KEY, lambda: DARK) is None
+    balances.get(KEY, read, LONG)
+    assert told.next() == "unread"
+    for _ in range(imagetone.BALANCE_TRIES):
+        balances.retry()
+        assert told.next() == "unread"
+    balances.retry()
+    assert balances._images[KEY].reading is False
+    assert len(reads) == 1 + imagetone.BALANCE_TRIES
+    assert balances.get(KEY, lambda: DARK, LONG) is None
     balances.forget_unread()
-    assert balances.get(KEY, lambda: DARK) == balance_of(DARK)
+    assert balances.get(KEY, lambda: DARK, LONG) == balance_of(DARK)
 
 
 def test_an_image_replaced_on_the_server_is_judged_again_and_the_others_are_not():
     balances, _told = _balances()
     other = ("other", "visual")
-    assert balances.get(KEY, lambda: DARK) == balances.get(other, lambda: DARK)
+    assert balances.get(KEY, lambda: DARK, LONG) == balances.get(other, lambda: DARK, LONG)
     balances.forget("image")
-    assert balances.get(KEY, lambda: BRIGHT) == balance_of(BRIGHT)
-    assert balances.get(other, lambda: BRIGHT) == balance_of(DARK)
+    assert balances.get(KEY, lambda: BRIGHT, LONG) == balance_of(BRIGHT)
+    assert balances.get(other, lambda: BRIGHT, LONG) == balance_of(DARK)
+
+
+def test_a_read_of_an_image_replaced_meanwhile_is_not_taken_for_the_new_one():
+    balances, told = _balances()
+    old = _Slow(DARK)
+    assert balances.get(KEY, old, NOT_AT_ALL) is None
+    late = balances._images[KEY]
+    balances.forget("image")
+    assert balances.get(KEY, lambda: BRIGHT, LONG) == balance_of(BRIGHT)
+    old.go_on.set()
+    assert late.answered.wait(LONG)
+    assert balances.get(KEY, old, LONG) == balance_of(BRIGHT)
+    assert told.said == []
