@@ -396,7 +396,9 @@ class StreamService:
 
         Called for every streamed image of a project as it starts to load, so the opens
         QGIS then makes one by one on its main thread find their confirmations already
-        under way together, rather than each waiting for its own in turn.
+        under way together, rather than each waiting for its own in turn. Called too for
+        an image drawn from memory, which reads nothing here and so would not have its
+        access confirmed again.
         """
         with suppress(StreamError):
             self._check_open()

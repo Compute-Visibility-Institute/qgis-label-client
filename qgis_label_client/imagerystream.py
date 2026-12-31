@@ -2709,6 +2709,10 @@ class ImageryStack:
             ]
             if again:
                 self.streaming._drawn_from_thread(again, started)
+            # An image drawn from what was kept was not asked of the service, which is where
+            # access is confirmed again once its hour is over. A refusal has it left out.
+            for position in read:
+                service.warm(AssetRef(plan.records[position].capture_id, tile.asset))
         body = body or imagerymosaic.empty_tile()
         if tile.generation == generation:
             self._tiles.put(tile, body)

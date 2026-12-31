@@ -197,6 +197,9 @@ class _Files:
     def check_open(self) -> None:
         return
 
+    def warm(self, ref) -> None:
+        return
+
     def size(self, ref) -> int:
         return len(self.images[ref.capture_id])
 

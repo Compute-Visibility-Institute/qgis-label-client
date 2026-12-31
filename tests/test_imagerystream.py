@@ -19,12 +19,16 @@ from qgis_label_client import imagerystream
 from qgis_label_client.core import imagerysource as rules
 from qgis_label_client.core import imagetone
 from qgis_label_client.core.assets import SignedAsset
+from qgis_label_client.core.chunkcache import ChunkCache
 from qgis_label_client.core.errors import BackendError
 from qgis_label_client.core.streaming import (
     AssetRef,
+    Grant,
     NotFoundError,
     NotPermittedError,
     NotSignedInError,
+    StreamService,
+    Upstream,
     UpstreamFailedError,
 )
 from qgis_label_client.settings import PluginSettings
@@ -224,7 +228,9 @@ def combined(monkeypatch):
     )
     instance = imagerystream.ImageryStreaming(plugin)
     instance._cover_factory = lambda: boxes_cover
-    instance._service = SimpleNamespace(check_open=lambda: None)
+    #: The images whose access the tiles had confirmed again if that was due.
+    warmed: list[AssetRef] = []
+    instance._service = SimpleNamespace(check_open=lambda: None, warm=warmed.append)
     instance._proxy = SimpleNamespace(port=8123, token="tok", prefix="http://127.0.0.1:8123/tok/")
     read: list[str] = []
     #: Capture ids of images GDAL cannot draw, for a test to fill.
@@ -276,6 +282,7 @@ def combined(monkeypatch):
     return SimpleNamespace(
         streaming=instance,
         read=read,
+        warmed=warmed,
         tones=tones,
         wholes=wholes,
         small=small,
@@ -974,7 +981,10 @@ def _signed_in_as(combined, email: str, authcfg: str = "cfg", *, signed_in: bool
     ``signed_in`` when somebody signed in, not when the sign-in was renewed."""
     streaming = combined.streaming
     streaming._service = SimpleNamespace(
-        check_open=lambda: None, reset=lambda: None, retry=lambda: None
+        check_open=lambda: None,
+        reset=lambda: None,
+        retry=lambda: None,
+        warm=lambda _ref: None,
     )
     streaming._cache = lambda: SimpleNamespace(bind_owner=lambda _owner: False, clear=lambda: None)
     paths = {
@@ -2711,6 +2721,56 @@ def test_an_adjustment_is_drawn_from_what_was_read(combined):
     stack._bump_mosaic()
     streaming._render_tile(_centre_tile(streaming))
     assert combined.read == [COVER.capture_id] * 2 and combined.wholes == [COVER.capture_id]
+
+
+def test_an_adjustment_has_access_to_the_images_it_draws_confirmed(combined):
+    streaming, stack = combined.streaming, combined.streaming.stack
+    streaming._render_tile(_centre_tile(streaming))
+    combined.warmed.clear()
+    stack.set_adjustments(imagetone.Adjustments(brightness=0.2))
+    streaming._render_tile(_centre_tile(streaming))
+    # Drawn from what was kept, and asked about all the same; the covered image is neither.
+    assert combined.read == [COVER.capture_id]
+    assert combined.warmed == [AssetRef(COVER.capture_id, "visual")]
+
+
+def test_a_slider_does_not_go_on_showing_an_image_no_longer_allowed(combined, tmp_path):
+    """Access withdrawn while the map stays where it is: nothing is read, so only drawing
+    from memory can find out."""
+    streaming, stack = combined.streaming, combined.streaming.stack
+    ref = AssetRef(COVER.capture_id, "visual")
+    allowed, asked, wall = [True], [], [1_000_000.0]
+
+    def sign(asked_for):
+        asked.append(asked_for)
+        if not allowed[0]:
+            raise NotPermittedError("access withdrawn")
+        return Grant(url="https://storage.example/a.tif", identity="a", lifetime_s=3600)
+
+    streaming._service = StreamService(
+        ChunkCache(tmp_path / "cache", chunk_size=10),
+        sign,
+        lambda _url, first, last: Upstream(206, bytes(last - first + 1), 100, "1"),
+        spawn=lambda work: work(),
+        wall=lambda: wall[0],
+        on_problem=lambda found, error: streaming._on_problem(
+            found.capture_id, found.asset, int(error.status), str(error)
+        ),
+    )
+    streaming._service.prepare(ref)
+    streaming._render_tile(_centre_tile(streaming))
+    allowed[0] = False
+    # Within the hour nothing is asked.
+    stack.set_adjustments(imagetone.Adjustments(brightness=0.2))
+    streaming._render_tile(_centre_tile(streaming))
+    assert asked == [ref] and streaming._refused == set()
+    wall[0] += 7200
+    kept = stack._pictures
+    stack.set_adjustments(imagetone.Adjustments(brightness=0.4))
+    streaming._render_tile(_centre_tile(streaming))
+    assert asked == [ref, ref] and streaming._refused == {COVER.capture_id}
+    streaming._rebuild_changed()
+    assert COVER.capture_id in stack._index.hidden and stack._pictures is not kept
 
 
 def test_a_slider_dragged_is_drawn_where_it_pauses(combined):
